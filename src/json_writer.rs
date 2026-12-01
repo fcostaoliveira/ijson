@@ -268,7 +268,8 @@ where
 {
     let bytes = s.as_bytes();
     let mut start = 0;
-    while let Some(i) = find_escape(bytes, start) {
+    let mut next = find_escape(bytes, 0);
+    while let Some(i) = next {
         if start < i {
             // Safety: `start` and `i` are 0, the length, or the index of an
             // ASCII byte (or one past it), so both are char boundaries.
@@ -276,6 +277,10 @@ where
         }
         f.write_char_escape(w, char_escape(bytes[i]))?;
         start = i + 1;
+        // Escapes tend to cluster (`\r\n`, escaped quotes around words): look
+        // at the next few bytes one by one before going back to the word scan,
+        // so an escape-dense string costs what serde_json's byte loop costs.
+        next = find_escape_after_escape(bytes, start);
     }
     if start < bytes.len() {
         // Safety: as above.
@@ -329,6 +334,28 @@ fn load_le(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0u8; 8];
     word.copy_from_slice(&bytes[at..at + 8]);
     u64::from_le_bytes(word)
+}
+
+/// Bytes checked one at a time after an escape before the word scan resumes.
+const NEAR: usize = 8;
+
+/// [`find_escape`] for the bytes after an escape: the first [`NEAR`] bytes
+/// one at a time, then the word scan.
+#[inline]
+fn find_escape_after_escape(bytes: &[u8], from: usize) -> Option<usize> {
+    let near = bytes.len().min(from + NEAR);
+    let mut i = from;
+    while i < near {
+        if needs_escape(bytes[i]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if near == bytes.len() {
+        None
+    } else {
+        find_escape(bytes, near)
+    }
 }
 
 /// Index of the first byte at or after `from` that needs escaping.
@@ -404,6 +431,11 @@ mod tests {
                             find_escape(&v, from),
                             expected,
                             "len {len} pos {pos} from {from}"
+                        );
+                        assert_eq!(
+                            find_escape_after_escape(&v, from),
+                            expected,
+                            "near: len {len} pos {pos} from {from}"
                         );
                     }
                 }
