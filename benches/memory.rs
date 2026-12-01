@@ -47,6 +47,19 @@ fn fixtures() -> Vec<(&'static str, String)> {
         ),
         ("floats-1024", float_array_json(1024)),
         ("ints-1024", int_array_json(1024)),
+        // Server-suite documents (harness r12): the 10-item document and the session documents.
+        (
+            "10items",
+            include_str!("fixtures/10items-2875.json").to_string(),
+        ),
+        (
+            "session-preload",
+            include_str!("fixtures/session-preload.json").to_string(),
+        ),
+        (
+            "session-write",
+            include_str!("fixtures/session-write.json").to_string(),
+        ),
     ]
 }
 

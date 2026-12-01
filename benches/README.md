@@ -38,6 +38,7 @@ cargo run --release --no-default-features --example mem_attribution -- benches/f
 | `clone-drop` | `.clone()` of a value (multi-target `JSON.SET`/`MERGE`/`ARRAPPEND` clone their argument per target; `JSON.GET` of subtrees); dropping a document (overwrite, `JSON.DEL`, expiry) | `clone/*`, `drop/*`, `drop-last-ref/{yelp,gmaps-place,refsnp-400}` (the only reference, so every string leaves the cache; documents with strings only) |
 | `cbor` | RDB save and load: `encode`, `decode`, compressed variants, the streaming encoder/decoder | `encode-yelp`, `decode-yelp`, `encode-compressed-yelp`, `decode-compressed-yelp`, `stream-encode-yelp-fresh-encoder`, `stream-decode-yelp` |
 | `mem-defrag` | `JSON.DEBUG MEMORY` (`mem_allocated`) and active defrag | `mem_allocated-yelp`, `defrag-copy-yelp` (strings still shared with another copy), `defrag-reinit-yelp` (the only copy), `defrag-cycle-yelp` (reinit timed too); each defrag follows `defrag_start`'s cache reinit, so every string moves |
+| `gaps` | Server-suite shapes where RedisJSON uses the most CPU per request: `JSON.DEBUG MEMORY`/`MEMORY USAGE` (`get_memory`), `DUMP` (`rdb_persistence::encode_value`: fresh stream encoder, plain re-encode when definitions do not pay, output from a one-byte `Vec`), `RESTORE … REPLACE` (`decode_for_load`, then the replaced value's drop), session caching (whole-document `JSON.GET`, `JSON.SET $` replacing the root) | `mem_allocated-10items` (warm), `mem_allocated-10items-x65536` (65,536 copies walked in a fixed random order: nodes not cache resident), `item-12-{hit-last,miss}` and `review-12-{hit-last,miss}` (lookups by `&str` in the 12-member objects of these documents), `dump/{10items,yelp}`, `restore-replace/{10items,yelp}`, `session-get/{preload,write}`, `session-set-replace` (a new userId per write) |
 
 `--bench memory` prints, per fixture, the bytes the allocator sees (peak and retained after parse, clone and
 CBOR decode, serialise peak, allocation count), `IValue::mem_allocated()` beside the allocator's truth, the CBOR
@@ -71,7 +72,9 @@ after dropping the parsed document, so every string is allocated as in an RDB lo
 
 `benches/fixtures/` holds minified copies of RedisJSON's `tests/files` and `tests/benchmarks/datasets` documents
 (yelp 38 KB, yahoo2 18 KB, a Google Maps place reply, homogeneous integer arrays, `parser-0000`, `pass-100`);
-`floats-1024` and `ints-1024` are generated with a fixed seed. `refsnp-400` is
+`floats-1024` and `ints-1024` are generated with a fixed seed. `10items-2875.json`, `session-preload.json` and
+`session-write.json` are the documents of redis-benchmarks-specification's `50Kkeys-json-10items-*` and
+`playbook-session-caching-json-100k-sessions-v2` suites (the write document keeps memtier's `__key__` placeholder). `refsnp-400` is
 `refsnp-unsupported-400.ndjson`, 400 distinct NCBI dbSNP RefSNP records, one per line, benchmarked as one
 `IValue` (one key) per line:
 

@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use ijson::{
-    decode, decode_compressed, encode, encode_compressed, Defrag, DefragAllocator, FPHAConfig,
-    FloatType, IArray, INumber, IObject, IString, IValue, IValueDeserSeed, StreamDecoder,
-    StreamEncoder, StreamEncoderConfig, TryExtend,
+    decode, decode_compressed, decode_with_depth_limit, encode, encode_compressed, encode_into,
+    Defrag, DefragAllocator, DocUse, FPHAConfig, FloatType, IArray, INumber, IObject, IString,
+    IValue, IValueDeserSeed, StreamDecoder, StreamEncoder, StreamEncoderConfig, TryExtend,
 };
 use serde::Serialize;
 
@@ -833,6 +833,166 @@ fn bench_memory_defrag(c: &mut Criterion) {
     g.finish();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Server-suite shapes (harness r12): the documents and call sequences of the JSON suites of
+// redis-benchmarks-specification where RedisJSON uses the most CPU per request
+// ---------------------------------------------------------------------------------------------
+
+/// `50Kkeys-json-10items-*`: every key holds this 2,875-byte document (10 items, 173 scalars in
+/// 40 objects and 11 arrays).
+const TEN_ITEMS: &str = include_str!("fixtures/10items-2875.json");
+/// `playbook-session-caching-json-100k-sessions-v2`: the 447-byte preload document and the
+/// write document, whose `user-__key__` memtier replaces with an independent random key.
+const SESSION_PRELOAD: &str = include_str!("fixtures/session-preload.json");
+const SESSION_WRITE: &str = include_str!("fixtures/session-write.json");
+
+// `rdb_persistence.rs` value-record markers.
+const MARKER_INLINE: u8 = 0;
+const MARKER_LOCAL: u8 = 3;
+
+/// `rdb_persistence::encode_value` at RedisJSON `9ca1c88`: a save without a session (DUMP,
+/// MIGRATE). A fresh encoder with the budget on (`local_config`, the default percentage) defines
+/// the strings that repeat inside the value; the record keeps that form only when it is smaller
+/// than plain CBOR (`pays`), else the value is encoded again as plain CBOR. The output starts as
+/// a one-byte `Vec`.
+fn dump_value(v: &IValue) -> Vec<u8> {
+    let mut bytes = vec![MARKER_LOCAL];
+    let mut encoder = StreamEncoder::new(StreamEncoderConfig {
+        table_budget_bytes: usize::MAX,
+    });
+    let used = encoder.encode_into(&mut bytes, v);
+    if used == DocUse::default() {
+        bytes[0] = MARKER_INLINE;
+    } else {
+        let stats = encoder.stats();
+        if stats.saved_bytes <= stats.defs {
+            bytes.clear();
+            bytes.push(MARKER_INLINE);
+            encode_into(v, &mut bytes);
+        }
+    }
+    bytes
+}
+
+/// `rdb_persistence::decode_for_load` for a record without a session (RESTORE), with the legacy
+/// depth limit off (its default).
+fn restore_value(bytes: &[u8]) -> IValue {
+    match bytes.split_first() {
+        Some((&MARKER_INLINE, cbor)) => decode_with_depth_limit(cbor, false).unwrap(),
+        Some((&MARKER_LOCAL, cbor)) => StreamDecoder::new().decode(cbor, false).unwrap(),
+        _ => unreachable!("dump_value writes marker 0 or 3"),
+    }
+}
+
+fn bench_gaps(c: &mut Criterion) {
+    init();
+    let mut g = c.benchmark_group("gaps");
+    let yelp_text = include_str!("fixtures/pass-jsonsl-yelp.json");
+    let ten = parse(TEN_ITEMS, None);
+    let yelp = parse(yelp_text, None);
+    // Every key of the 10-item and yelp suites holds the same document, so each of its strings
+    // has thousands of owners. A second copy kept alive gives every string at least two, which
+    // is what decides whether the stream encoder defines it (`AddressDictionary::can_define`)
+    // and makes every string a cache hit when a RESTORE decodes it.
+    let _twins = (parse(TEN_ITEMS, None), parse(yelp_text, None));
+
+    // JSON.DEBUG MEMORY and MEMORY USAGE (`get_memory`): one `mem_allocated` walk per command.
+    // Warm: one document, every node in cache.
+    g.bench_function("mem_allocated-10items", |b| {
+        b.iter(|| black_box(black_box(&ten).mem_allocated()))
+    });
+    // Cold: the suite's 50,000 keys (391 MB) do not fit in any cache, so each command walks nodes
+    // that are not resident. 65,536 parsed copies (about 290 MB; their strings shared, as across
+    // the suite's keys) are walked in a fixed pseudo-random order, one per iteration.
+    {
+        const N: usize = 65_536;
+        let docs: Vec<IValue> = (0..N).map(|_| parse(TEN_ITEMS, None)).collect();
+        let mut order: Vec<usize> = (0..N).collect();
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+        for i in (1..N).rev() {
+            order.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+        }
+        let mut i = 0usize;
+        g.bench_function("mem_allocated-10items-x65536", |b| {
+            b.iter(|| {
+                i = (i + 1) & (N - 1);
+                black_box(docs[order[i]].mem_allocated())
+            })
+        });
+    }
+
+    // Lookups in 12-member objects (`JSON.GET`/`JSON.SET` paths and filters into
+    // `$.items[*]` and `$.businesses[*].reviews[*]`), by `&str` as json_path does: the object
+    // shape of these documents, just above `SMALL_OBJECT_THRESHOLD` (8), so it carries a table.
+    let item = ten["items"][0].as_object().unwrap().clone();
+    assert_eq!(item.len(), 12);
+    let review = yelp["businesses"][0]["reviews"][0]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(review.len(), 12);
+    let item_last = item.keys().last().unwrap().clone();
+    let review_last = review.keys().last().unwrap().clone();
+    g.bench_function("item-12-hit-last", |b| {
+        b.iter(|| black_box(black_box(&item).get(item_last.as_str())))
+    });
+    g.bench_function("item-12-miss", |b| {
+        b.iter(|| black_box(black_box(&item).get("not_there")))
+    });
+    g.bench_function("review-12-hit-last", |b| {
+        b.iter(|| black_box(black_box(&review).get(review_last.as_str())))
+    });
+    g.bench_function("review-12-miss", |b| {
+        b.iter(|| black_box(black_box(&review).get("not_there")))
+    });
+
+    // DUMP: `encode_value`; the output is freed inside the timed section, as after `save_slice`.
+    for (name, doc) in [("10items", &ten), ("yelp", &yelp)] {
+        g.bench_with_input(BenchmarkId::new("dump", name), doc, |b, d| {
+            b.iter(|| black_box(dump_value(d)))
+        });
+    }
+    // RESTORE ... REPLACE of the DUMP payload onto the key that holds the same document: decode
+    // (its strings are cache hits, held by the old value), then drop the replaced value.
+    for (name, doc) in [("10items", &ten), ("yelp", &yelp)] {
+        let payload = dump_value(doc);
+        let mut cur = restore_value(&payload);
+        g.bench_function(BenchmarkId::new("restore-replace", name), |b| {
+            b.iter(|| {
+                let old = std::mem::replace(&mut cur, restore_value(black_box(&payload)));
+                drop(old);
+            })
+        });
+    }
+
+    // Session caching: 90 % JSON.GET of the whole document (compact), 10 % JSON.SET $ of a write
+    // document that replaces the root. Reads see the preload shape until a key is overwritten.
+    for (name, text) in [("preload", SESSION_PRELOAD), ("write", SESSION_WRITE)] {
+        let doc = parse(text, None);
+        g.bench_with_input(BenchmarkId::new("session-get", name), &doc, |b, d| {
+            b.iter(|| black_box(serialise_compact(d)))
+        });
+    }
+    // JSON.SET $: parse, then drop the replaced document. The userId differs between writes (a
+    // fresh random key), so each parse interns one new string and each drop frees the last
+    // reference to the previous one; the other strings are shared, as across the 100k keys.
+    {
+        let texts: Vec<String> = (1..=1024)
+            .map(|k| SESSION_WRITE.replace("__key__", &(10_000 + k * 89).to_string()))
+            .collect();
+        let mut cur = parse(&texts[0], None);
+        let mut i = 0usize;
+        g.bench_function("session-set-replace", |b| {
+            b.iter(|| {
+                i = (i + 1) & 1023;
+                let old = std::mem::replace(&mut cur, parse(black_box(&texts[i]), None));
+                drop(old);
+            })
+        });
+    }
+    g.finish();
+}
+
 fn config() -> Criterion {
     Criterion::default()
         .sample_size(50)
@@ -844,6 +1004,6 @@ criterion_group! {
     name = referee;
     config = config();
     targets = bench_parse, bench_serialise, bench_lookup, bench_mutation, bench_typed_arrays,
-              bench_clone_drop, bench_cbor, bench_memory_defrag
+              bench_clone_drop, bench_cbor, bench_memory_defrag, bench_gaps
 }
 criterion_main!(referee);
