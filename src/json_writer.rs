@@ -292,13 +292,14 @@ where
     let mut i = first;
     while i < bytes.len() {
         let b = bytes[i];
-        if NEEDS_ESCAPE[b as usize] {
+        let escape = ESCAPE[b as usize];
+        if escape != 0 {
             if start < i {
                 // Safety: `start` and `i` are 0, the length, or the index of
                 // an ASCII byte (or one past it), so both are char boundaries.
                 f.write_string_fragment(w, unsafe { s.get_unchecked(start..i) })?;
             }
-            f.write_char_escape(w, char_escape(b))?;
+            f.write_char_escape(w, char_escape(escape, b))?;
             start = i + 1;
         }
         i += 1;
@@ -310,29 +311,41 @@ where
     Ok(())
 }
 
-/// [`needs_escape`] as a table.
-static NEEDS_ESCAPE: [bool; 256] = {
-    let mut t = [false; 256];
+/// serde_json's `ESCAPE` table: for each byte, 0 if it is written as it is,
+/// else the letter of its escape (`u` for `\u00XX`). Keeping the letter in the
+/// table (rather than mapping the byte to a `CharEscape` with a match) lets the
+/// compiler fold the mapping and the formatter's own match into a lookup, as
+/// it does in serde_json; a compare chain there mispredicts on mixed escapes.
+static ESCAPE: [u8; 256] = {
+    let mut t = [0u8; 256];
     let mut b = 0;
-    while b < 256 {
-        t[b] = needs_escape(b as u8);
+    while b < 0x20 {
+        t[b] = b'u';
         b += 1;
     }
+    t[0x08] = b'b';
+    t[0x09] = b't';
+    t[0x0A] = b'n';
+    t[0x0C] = b'f';
+    t[0x0D] = b'r';
+    t[b'"' as usize] = b'"';
+    t[b'\\' as usize] = b'\\';
     t
 };
 
-/// The escape serde_json's `ESCAPE` table assigns to a byte that needs one.
+/// The `CharEscape` for an [`ESCAPE`] table entry, as in serde_json.
 #[inline]
-fn char_escape(byte: u8) -> CharEscape {
-    match byte {
+fn char_escape(escape: u8, byte: u8) -> CharEscape {
+    match escape {
+        b'b' => CharEscape::Backspace,
+        b't' => CharEscape::Tab,
+        b'n' => CharEscape::LineFeed,
+        b'f' => CharEscape::FormFeed,
+        b'r' => CharEscape::CarriageReturn,
         b'"' => CharEscape::Quote,
         b'\\' => CharEscape::ReverseSolidus,
-        0x08 => CharEscape::Backspace,
-        b'\t' => CharEscape::Tab,
-        b'\n' => CharEscape::LineFeed,
-        0x0C => CharEscape::FormFeed,
-        b'\r' => CharEscape::CarriageReturn,
-        _ => CharEscape::AsciiControl(byte),
+        b'u' => CharEscape::AsciiControl(byte),
+        _ => unreachable!(),
     }
 }
 
@@ -423,6 +436,13 @@ mod tests {
                     assert_eq!(got, expected, "byte {b:#x} lane {lane} fill {fill:#x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn escape_table_matches_needs_escape() {
+        for b in 0..=255u8 {
+            assert_eq!(ESCAPE[b as usize] != 0, needs_escape(b), "byte {b:#x}");
         }
     }
 
