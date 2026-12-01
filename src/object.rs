@@ -65,7 +65,7 @@ struct KeyValuePair {
 }
 
 /// Objects with capacity at or below this threshold store no hash table.
-const SMALL_OBJECT_THRESHOLD: u32 = 8;
+const SMALL_OBJECT_THRESHOLD: u32 = 12;
 
 /// Whether an object of this capacity carries a hash table.
 fn has_table(cap: u32) -> bool {
