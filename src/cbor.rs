@@ -452,13 +452,24 @@ impl<'de> serde::de::Visitor<'de> for ValueSeed<'_, '_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<IValue, A::Error> {
         let mut object = IObject::with_capacity(access.size_hint().unwrap_or(0).min(1024))
             .map_err(|_| self.context.fail(CborDecodeError::AllocError))?;
+        // Home buckets of the items inserted so far, while the object keeps the capacity
+        // it was created with; any other insertion ends their use.
+        let mut homes = [0u8; crate::object::DECODE_HOMES];
+        let mut memo = object.decode_homes_fit();
         while let Some(key) = access.next_key_seed(KeySeed {
             context: self.context,
         })? {
             let value = access.next_value_seed(self.child())?;
-            object
-                .insert(key, value)
-                .map_err(|_| self.context.fail(CborDecodeError::AllocError))?;
+            if memo && object.len() < object.capacity() {
+                // SAFETY: the object fits the memo, has room, and every item so far
+                // was inserted here with `homes`.
+                unsafe { object.insert_decoded(&mut homes, key, value) };
+            } else {
+                memo = false;
+                object
+                    .insert(key, value)
+                    .map_err(|_| self.context.fail(CborDecodeError::AllocError))?;
+            }
         }
         Ok(object.into())
     }

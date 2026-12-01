@@ -72,6 +72,10 @@ fn has_table(cap: u32) -> bool {
     cap > SMALL_OBJECT_THRESHOLD
 }
 
+/// Largest capacity built by [`IObject::insert_decoded`]; its homes (below
+/// `hash_capacity(32) = 40`) fit a byte each.
+pub(crate) const DECODE_HOMES: usize = 32;
+
 fn hash_capacity(cap: u32) -> usize {
     // Widen before the arithmetic: `cap + cap/4` would overflow u32 near its ceiling.
     cap as usize + cap as usize / 4
@@ -739,6 +743,84 @@ impl IObject {
         Ok(obj)
     }
 
+    /// Whether [`IObject::insert_decoded`] can build this object: it carries a hash table
+    /// and its capacity is at most [`DECODE_HOMES`] items.
+    pub(crate) fn decode_homes_fit(&self) -> bool {
+        let cap = self.capacity();
+        has_table(cap) && cap as usize <= DECODE_HOMES
+    }
+
+    /// Inserts like [`IObject::insert`] (a duplicate key keeps its position and takes the
+    /// new value), remembering each item's home bucket in `homes` so that no probe step
+    /// hashes a resident key or divides. The table is identical to the one `insert` builds.
+    ///
+    /// # Safety
+    /// `decode_homes_fit()` holds, `len() < capacity()`, and every item in the object was
+    /// inserted by this function with the same `homes`.
+    pub(crate) unsafe fn insert_decoded(
+        &mut self,
+        homes: &mut [u8; DECODE_HOMES],
+        key: IString,
+        value: IValue,
+    ) {
+        let mut hd = self.header_mut();
+        let split = hd.split();
+        let hash_cap = hash_capacity(split.cap);
+        let home = hash_bucket(&key, hash_cap);
+        // Robin Hood probe of `find_bucket`, with resident homes read from the memo. A
+        // table of `hash_cap > len` buckets always holds an empty one, so the loop ends.
+        let mut bucket = home;
+        let mut dist = 0;
+        let found = loop {
+            let index = *split.table.get_unchecked(bucket);
+            if index == u32::MAX {
+                break Err(bucket);
+            }
+            if split.items.get_unchecked(index as usize).key == key {
+                break Ok(index as usize);
+            }
+            let resident = *homes.get_unchecked(index as usize) as usize;
+            let key_dist = if bucket >= resident {
+                bucket - resident
+            } else {
+                bucket + hash_cap - resident
+            };
+            if key_dist < dist {
+                break Err(bucket);
+            }
+            dist += 1;
+            bucket += 1;
+            if bucket == hash_cap {
+                bucket = 0;
+            }
+        };
+        match found {
+            Ok(index) => {
+                // `insert` drops the incoming key, then the replaced value.
+                drop(key);
+                let split = hd.split_mut();
+                let item = split.items.get_unchecked_mut(index);
+                drop(mem::replace(&mut item.value, value));
+            }
+            Err(mut bucket) => {
+                let mut index = hd.push(key, value);
+                *homes.get_unchecked_mut(index as usize) = home as u8;
+                // The swaps of `SplitHeaderMut::shift`, wrapping by comparison.
+                let table = hd.split_mut().table;
+                loop {
+                    mem::swap(table.get_unchecked_mut(bucket), &mut index);
+                    if index == u32::MAX {
+                        break;
+                    }
+                    bucket += 1;
+                    if bucket == hash_cap {
+                        bucket = 0;
+                    }
+                }
+            }
+        }
+    }
+
     fn header(&self) -> ThinRef<'_, Header> {
         unsafe { ThinRef::new(self.0.ptr().cast()) }
     }
@@ -1362,6 +1444,42 @@ impl<A: DefragAllocator> Defrag<A> for IObject {
 mod tests {
     use super::*;
     use crate::convert::TryCollect;
+
+    /// `insert_decoded` builds the same items, table and capacity as `insert`, with
+    /// duplicate keys, wrapping probes and every capacity the memo covers.
+    #[test]
+    fn decoded_insertion_builds_the_insert_table() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(46);
+        for trial in 0..2_000 {
+            let cap = rng.gen_range(9..=DECODE_HOMES);
+            // Some keys repeat, as a CBOR map may hold duplicates.
+            let n = rng.gen_range(1..=cap);
+            let keys: Vec<IString> = (0..n)
+                .map(|_| IString::intern(&format!("decoded key {}", rng.gen_range(0..2 * cap))))
+                .collect();
+            let mut expected = IObject::with_capacity(cap).unwrap();
+            let mut built = IObject::with_capacity(cap).unwrap();
+            let mut homes = [0u8; DECODE_HOMES];
+            assert!(built.decode_homes_fit());
+            for (i, key) in keys.iter().enumerate() {
+                expected.insert(key.clone(), IValue::from(i)).unwrap();
+                assert!(built.len() < built.capacity());
+                unsafe { built.insert_decoded(&mut homes, key.clone(), IValue::from(i)) };
+            }
+            assert_eq!(built.capacity(), expected.capacity(), "trial {trial}");
+            let (a, b) = (built.header().split(), expected.header().split());
+            assert_eq!(a.table, b.table, "trial {trial}");
+            assert_eq!(
+                built.iter().collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>(),
+                "trial {trial}"
+            );
+            assert_eq!(built.mem_allocated().to_bits(), expected.mem_allocated().to_bits());
+        }
+        assert!(!IObject::with_capacity(8).unwrap().decode_homes_fit());
+        assert!(!IObject::with_capacity(DECODE_HOMES + 1).unwrap().decode_homes_fit());
+    }
 
     #[test]
     fn unique_entries_preserve_colliding_keys() {
