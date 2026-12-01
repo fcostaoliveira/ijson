@@ -108,18 +108,53 @@ impl ProbeKey for IString {
     }
     #[inline]
     fn matches(&self, resident: &IString) -> bool {
-        resident == self
+        if resident.raw_word() == self.raw_word() {
+            return true;
+        }
+        // Two inline strings with different words hold different bytes. Anything else (a heap
+        // string on either side, e.g. a short key re-allocated by defrag) compares bytes.
+        if resident.is_inline_word() && self.is_inline_word() {
+            return false;
+        }
+        resident.as_str() == self.as_str()
     }
 }
 
-impl ProbeKey for str {
+/// A borrowed `&str` probe, with the inline word it would have as an `IString` (0 if none),
+/// computed once per lookup so that inline resident keys compare as one word, not as bytes.
+struct StrProbe<'a> {
+    s: &'a str,
+    inline_word: usize,
+}
+
+impl<'a> StrProbe<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self {
+            s,
+            inline_word: IString::inline_word_of(s),
+        }
+    }
+}
+
+impl ProbeKey for StrProbe<'_> {
     #[inline]
     fn probe_bucket(&self, hash_cap: usize) -> usize {
-        hash_str(self) % hash_cap
+        hash_str(self.s) % hash_cap
     }
     #[inline]
     fn matches(&self, resident: &IString) -> bool {
-        resident.as_str() == self
+        // `inline_word` is never 0 for a real key, and no `IString` has word 0.
+        if resident.raw_word() == self.inline_word {
+            return true;
+        }
+        // An inline resident with another word holds other bytes: either the probe is inline
+        // too (different word, different bytes) or the probe is empty or longer than 7 bytes.
+        if resident.is_inline_word() {
+            return false;
+        }
+        // Heap resident (long key, the empty string, or a short key re-allocated by defrag).
+        resident.as_str() == self.s
     }
 }
 
@@ -1216,7 +1251,7 @@ impl ObjectIndex for &str {
             return None;
         }
         let hd = v.header().split();
-        if let Some(bucket) = hd.find_occupied(self) {
+        if let Some(bucket) = hd.find_occupied(&StrProbe::new(self)) {
             // Safety: Bucket index is valid
             unsafe {
                 let index = if has_table(hd.cap) {
@@ -1238,7 +1273,7 @@ impl ObjectIndex for &str {
         } else {
             // Safety: not static
             let hd = unsafe { v.header_mut().split_mut() };
-            if let Some(bucket) = hd.as_ref().find_occupied(self) {
+            if let Some(bucket) = hd.as_ref().find_occupied(&StrProbe::new(self)) {
                 // Safety: Bucket index is valid
                 unsafe {
                     let index = if has_table(hd.cap) {
@@ -1269,7 +1304,7 @@ impl ObjectIndex for &str {
             // Safety: not static
             let mut hd = unsafe { v.header_mut() };
             let mut split = hd.reborrow().split_mut();
-            if let Some(bucket) = split.as_ref().find_occupied(self) {
+            if let Some(bucket) = split.as_ref().find_occupied(&StrProbe::new(self)) {
                 // Safety: Bucket index is valid
                 unsafe {
                     split.remove_bucket(bucket);

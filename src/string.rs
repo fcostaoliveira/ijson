@@ -187,6 +187,24 @@ impl IString {
         }
     }
 
+    /// This build has no inline strings: no `&str` has an inline word (0 means none).
+    #[inline]
+    pub(crate) fn inline_word_of(_s: &str) -> usize {
+        0
+    }
+
+    /// This string's pointer, for identity comparisons.
+    #[inline]
+    pub(crate) fn raw_word(&self) -> usize {
+        self.0.ptr_usize()
+    }
+
+    /// This build has no inline strings.
+    #[inline]
+    pub(crate) fn is_inline_word(&self) -> bool {
+        false
+    }
+
     /// Converts a `&str` to an `IString` by interning it in the global string cache.
     #[must_use]
     pub fn intern(s: &str) -> Self {

@@ -1357,6 +1357,87 @@ mod tests_defrag {
         assert_eq!(val, defrag_val);
     }
 
+    // Lookups compare inline resident keys by their tagged word. Defrag re-allocates short keys
+    // on the heap, so a short key can be resident in either form: every probe must still find it.
+    #[test]
+    fn test_lookup_short_keys_after_defrag() {
+        let keys: Vec<String> = [
+            "id", "name", "qty", "price", "active", "sku", "vendor", "rating",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain((0..6).map(|i| format!("a_longer_key_{i}")))
+        .collect();
+        let absent = ["nam", "names", "", "qtx", "a_longer_key_9", "rating_"];
+        let check = |obj: &mut IValue, stage: &str| {
+            let o = obj.as_object_mut().unwrap();
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(
+                    o.get(k.as_str()).and_then(IValue::to_i64),
+                    Some(i as i64),
+                    "{stage}: get {k}"
+                );
+                assert_eq!(
+                    o.get(&IString::intern(k)).and_then(IValue::to_i64),
+                    Some(i as i64),
+                    "{stage}: get IString {k}"
+                );
+                assert!(o.get_mut(k.as_str()).is_some(), "{stage}: get_mut {k}");
+            }
+            for k in absent {
+                assert!(o.get(k).is_none(), "{stage}: absent {k:?}");
+                assert!(
+                    o.get(&IString::intern(k)).is_none(),
+                    "{stage}: absent IString {k:?}"
+                );
+            }
+        };
+        for n in [4, keys.len()] {
+            // 4 keys: no hash table (scan); 14 keys: hash table.
+            let mut obj = IObject::new();
+            for (i, k) in keys.iter().take(n).enumerate() {
+                obj.insert(k.as_str(), IValue::from(i as i64));
+            }
+            let keys_n = keys.len();
+            let mut v: IValue = obj.into();
+            if n == keys_n {
+                check(&mut v, "before defrag");
+            }
+            let mut d = v.clone().defrag(&mut DummyDefragAllocator);
+            assert_eq!(v, d);
+            if n == keys_n {
+                check(&mut d, "after defrag");
+            } else {
+                let o = d.as_object_mut().unwrap();
+                for (i, k) in keys.iter().take(n).enumerate() {
+                    assert_eq!(
+                        o.get(k.as_str()).and_then(IValue::to_i64),
+                        Some(i as i64),
+                        "small: get {k}"
+                    );
+                    assert_eq!(
+                        o.remove(k.as_str()).map(|v| v.to_i64()),
+                        Some(Some(i as i64)),
+                        "small: remove {k}"
+                    );
+                }
+                assert!(o.is_empty());
+            }
+            // Removal by &str on the defragged table object.
+            if n == keys_n {
+                let o = d.as_object_mut().unwrap();
+                for (i, k) in keys.iter().enumerate().rev() {
+                    assert_eq!(
+                        o.remove(k.as_str()).and_then(|v| v.to_i64()),
+                        Some(i as i64),
+                        "remove {k}"
+                    );
+                }
+                assert!(o.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn test_defrag_null() {
         test_defrag_generic(ijson!(null));

@@ -308,6 +308,31 @@ impl IString {
         }
     }
 
+    /// The tagged word an inline `IString` holding `s` has, or 0 when `s` is not stored inline
+    /// (empty or longer than 7 bytes). Inline strings with equal bytes have equal words, because
+    /// `new_inline_string` zeroes the unused bytes. 0 is never the word of an `IString`.
+    #[inline]
+    pub(crate) fn inline_word_of(s: &str) -> usize {
+        if s.is_empty() || !can_inline_string(s) {
+            return 0;
+        }
+        // Safety: non-empty, at most 7 bytes, valid UTF-8. An inline string owns no allocation,
+        // and `ManuallyDrop` keeps it from being dropped at all.
+        let tmp = mem::ManuallyDrop::new(unsafe { Self::new_inline_string(s) });
+        tmp.0.ptr_usize()
+    }
+
+    /// This string's tagged word (pointer or inline bytes), for identity comparisons.
+    #[inline]
+    pub(crate) fn raw_word(&self) -> usize {
+        self.0.ptr_usize()
+    }
+
+    #[inline]
+    pub(crate) fn is_inline_word(&self) -> bool {
+        self.is_inline()
+    }
+
     fn is_inline(&self) -> bool {
         (self.0.ptr_usize() % ALIGNMENT) == TypeTag::InlineString as usize
     }
