@@ -199,12 +199,6 @@ impl IString {
         self.0.ptr_usize()
     }
 
-    /// This build has no inline strings.
-    #[inline]
-    pub(crate) fn is_inline_word(&self) -> bool {
-        false
-    }
-
     /// Converts a `&str` to an `IString` by interning it in the global string cache.
     #[must_use]
     pub fn intern(s: &str) -> Self {

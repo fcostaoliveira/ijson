@@ -112,53 +112,18 @@ impl ProbeKey for IString {
     }
     #[inline]
     fn matches(&self, resident: &IString) -> bool {
-        if resident.raw_word() == self.raw_word() {
-            return true;
-        }
-        // Two inline strings with different words hold different bytes. Anything else (a heap
-        // string on either side, e.g. a short key re-allocated by defrag) compares bytes.
-        if resident.is_inline_word() && self.is_inline_word() {
-            return false;
-        }
-        resident.as_str() == self.as_str()
+        resident == self
     }
 }
 
-/// A borrowed `&str` probe, with the inline word it would have as an `IString` (0 if none),
-/// computed once per lookup so that inline resident keys compare as one word, not as bytes.
-struct StrProbe<'a> {
-    s: &'a str,
-    inline_word: usize,
-}
-
-impl<'a> StrProbe<'a> {
-    #[inline]
-    fn new(s: &'a str) -> Self {
-        Self {
-            s,
-            inline_word: IString::inline_word_of(s),
-        }
-    }
-}
-
-impl ProbeKey for StrProbe<'_> {
+impl ProbeKey for str {
     #[inline]
     fn probe_bucket(&self, hash_cap: usize) -> usize {
-        hash_str(self.s) % hash_cap
+        hash_str(self) % hash_cap
     }
     #[inline]
     fn matches(&self, resident: &IString) -> bool {
-        // `inline_word` is never 0 for a real key, and no `IString` has word 0.
-        if resident.raw_word() == self.inline_word {
-            return true;
-        }
-        // An inline resident with another word holds other bytes: either the probe is inline
-        // too (different word, different bytes) or the probe is empty or longer than 7 bytes.
-        if resident.is_inline_word() {
-            return false;
-        }
-        // Heap resident (long key, the empty string, or a short key re-allocated by defrag).
-        resident.as_str() == self.s
+        resident.as_str() == self
     }
 }
 
@@ -221,27 +186,28 @@ impl<'a> SplitHeader<'a> {
         }
         Err(u32::MAX)
     }
-    // Item index holding a `&str` probe. In table mode, when the probe is an inline string and
-    // the object has at most `WORD_SCAN_MAX_ITEMS` items, scan the items comparing tagged words
-    // first: no SipHash and no division. Keys are unique by content, so a word match is the key.
-    // Without a match, fall back to the hashed probe, which also finds a short key that is
-    // resident as a heap string (re-allocated by defrag) and handles misses.
+    // Item index holding a `&str` probe. In table mode, when the object has at most
+    // `WORD_SCAN_MAX_ITEMS` items and the probe would be an inline string, scan the items
+    // comparing tagged words first: no SipHash and no division. Keys are unique by content, so a
+    // word match is the key. The probe's word is built only here, so lookups in no-table or
+    // larger objects pay nothing for it. Without a match, fall back to the hashed probe, which
+    // also finds a short key that is resident as a heap string (re-allocated by defrag) and
+    // settles misses.
     #[inline]
-    fn find_item_str(&self, probe: &StrProbe<'_>) -> Option<usize> {
+    fn find_item_str(&self, key: &str) -> Option<usize> {
         if !has_table(self.cap) {
-            return self.find_occupied(probe).map(|i| i as usize);
+            return self.find_occupied(key).map(|i| i as usize);
         }
-        if probe.inline_word != 0 && self.items.len() <= WORD_SCAN_MAX_ITEMS {
-            if let Some(i) = self
-                .items
-                .iter()
-                .position(|kvp| kvp.key.raw_word() == probe.inline_word)
-            {
-                return Some(i);
+        if self.items.len() <= WORD_SCAN_MAX_ITEMS {
+            let word = IString::inline_word_of(key);
+            if word != 0 {
+                if let Some(i) = self.items.iter().position(|kvp| kvp.key.raw_word() == word) {
+                    return Some(i);
+                }
             }
         }
         // Safety: the bucket returned by `find_occupied` is valid and occupied.
-        self.find_occupied(probe)
+        self.find_occupied(key)
             .map(|bucket| unsafe { *self.table.get_unchecked(bucket as usize) as usize })
     }
 
@@ -1279,7 +1245,7 @@ impl ObjectIndex for &str {
             return None;
         }
         let hd = v.header().split();
-        let index = hd.find_item_str(&StrProbe::new(self))?;
+        let index = hd.find_item_str(self)?;
         // Safety: the index is in bounds
         let item = unsafe { hd.items.get_unchecked(index) };
         Some((&item.key, &item.value))
@@ -1291,7 +1257,7 @@ impl ObjectIndex for &str {
         }
         // Safety: not static
         let hd = unsafe { v.header_mut().split_mut() };
-        let index = hd.as_ref().find_item_str(&StrProbe::new(self))?;
+        let index = hd.as_ref().find_item_str(self)?;
         // Safety: the index is in bounds
         let item = unsafe { hd.items.get_unchecked_mut(index) };
         Some((&item.key, &mut item.value))
@@ -1311,7 +1277,7 @@ impl ObjectIndex for &str {
             // Safety: not static
             let mut hd = unsafe { v.header_mut() };
             let mut split = hd.reborrow().split_mut();
-            if let Some(bucket) = split.as_ref().find_occupied(&StrProbe::new(self)) {
+            if let Some(bucket) = split.as_ref().find_occupied(self) {
                 // Safety: Bucket index is valid
                 unsafe {
                     split.remove_bucket(bucket);
