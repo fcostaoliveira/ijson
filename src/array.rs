@@ -1307,17 +1307,15 @@ impl IArray {
         }
     }
 
-    pub(crate) fn mem_allocated(&self) -> f64 {
+    /// The parts of `IValue::mem_allocated` for an array, read by its explicit-stack walk: `None` for a static array, else its own allocation in bytes and its
+    /// `IValue` elements (`None` for a typed array, whose elements own no memory).
+    pub(crate) fn mem_walk_parts(&self) -> Option<(f64, Option<&[IValue]>)> {
         if self.is_static() {
-            0.0
+            None
         } else {
             let tag = self.header().type_tag();
             let layout_size = Self::layout(self.capacity(), tag).unwrap().size();
-            let contained_size = self
-                .as_slice_of::<IValue>()
-                .map(|slice| slice.iter().map(IValue::mem_allocated_child).sum::<f64>())
-                .unwrap_or(0.0);
-            layout_size as f64 + contained_size
+            Some((layout_size as f64, self.as_slice_of::<IValue>()))
         }
     }
 }

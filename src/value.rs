@@ -363,8 +363,7 @@ impl IValue {
             // Safety: We checked the type
             Number => unsafe { self.as_number_unchecked() }.mem_allocated() as f64,
             String => unsafe { self.as_string_unchecked() }.mem_allocated(),
-            Array => unsafe { self.as_array_unchecked() }.mem_allocated(),
-            Object => unsafe { self.as_object_unchecked() }.mem_allocated(),
+            Array | Object => mem_walk(self),
         }
     }
 
@@ -1075,6 +1074,160 @@ impl Default for IValue {
     }
 }
 
+/// Depth of the explicit stack in [`mem_walk`]; deeper containers are measured by a nested walk.
+const MEM_WALK_DEPTH: usize = 32;
+
+/// One open container of [`mem_walk`]: its remaining children, its own allocation and the sum of
+/// its children so far. `key` holds the key's share while an object member's container value is
+/// being walked.
+enum MemFrame<'a> {
+    Array {
+        items: std::slice::Iter<'a, IValue>,
+        layout: f64,
+        acc: f64,
+    },
+    Object {
+        items: crate::object::Iter<'a>,
+        layout: f64,
+        acc: f64,
+        key: f64,
+    },
+}
+
+/// Opens a container: its frame, or its complete size when it has no children to walk (static or
+/// typed). Each value is the expression of `IArray::mem_allocated` / `IObject::mem_allocated`.
+#[inline(always)]
+fn mem_open(v: &IValue) -> Result<MemFrame<'_>, f64> {
+    if v.type_() == ValueType::Array {
+        // Safety: We checked the type
+        match unsafe { v.as_array_unchecked() }.mem_walk_parts() {
+            None => Err(0.0),
+            Some((layout, Some(slice))) => Ok(MemFrame::Array {
+                items: slice.iter(),
+                layout,
+                acc: -0.0,
+            }),
+            Some((layout, None)) => Err(layout + 0.0),
+        }
+    } else {
+        // Safety: the caller passes an array or an object
+        let obj = unsafe { v.as_object_unchecked() };
+        match obj.mem_walk_layout() {
+            None => Err(0.0),
+            Some(layout) => Ok(MemFrame::Object {
+                items: obj.iter(),
+                layout,
+                acc: -0.0,
+                key: 0.0,
+            }),
+        }
+    }
+}
+
+/// `mem_allocated` of an array or object without recursion: a fixed stack of open containers
+/// (no heap), scalars summed in place. Every container sums its children in order from -0.0 and
+/// adds the sum to its own allocation, and an object member is `key + value`, exactly as the
+/// recursive `IArray::mem_allocated` / `IObject::mem_allocated`, so the result is bit-identical.
+fn mem_walk(root: &IValue) -> f64 {
+    let mut stack: [std::mem::MaybeUninit<MemFrame<'_>>; MEM_WALK_DEPTH] =
+        [const { std::mem::MaybeUninit::uninit() }; MEM_WALK_DEPTH];
+    match mem_open(root) {
+        Ok(frame) => {
+            stack[0].write(frame);
+        }
+        Err(size) => return size,
+    }
+    let mut len = 1;
+    loop {
+        // Safety: stack[..len] are initialised
+        let top = unsafe { stack[len - 1].assume_init_mut() };
+        // Next child that is an open container, or a finished value to hand to the parent.
+        let child = match top {
+            MemFrame::Array { items, acc, .. } => match items.next() {
+                Some(v) => match v.type_() {
+                    ValueType::Array | ValueType::Object => v,
+                    _ => {
+                        *acc += v.mem_allocated_child();
+                        continue;
+                    }
+                },
+                None => {
+                    if let Some(size) = mem_pop(&mut stack, &mut len) {
+                        return size;
+                    }
+                    continue;
+                }
+            },
+            MemFrame::Object {
+                items, acc, key, ..
+            } => match items.next() {
+                Some((k, v)) => match v.type_() {
+                    ValueType::Array | ValueType::Object => {
+                        *key = k.mem_allocated();
+                        v
+                    }
+                    _ => {
+                        *acc += k.mem_allocated() + v.mem_allocated_child();
+                        continue;
+                    }
+                },
+                None => {
+                    if let Some(size) = mem_pop(&mut stack, &mut len) {
+                        return size;
+                    }
+                    continue;
+                }
+            },
+        };
+        let size = if len == MEM_WALK_DEPTH {
+            mem_walk(child)
+        } else {
+            match mem_open(child) {
+                Ok(frame) => {
+                    stack[len].write(frame);
+                    len += 1;
+                    continue;
+                }
+                Err(size) => size,
+            }
+        };
+        // Safety: stack[..len] are initialised
+        mem_deliver(unsafe { stack[len - 1].assume_init_mut() }, size);
+    }
+}
+
+/// Adds a finished child's size to its parent frame.
+#[inline(always)]
+fn mem_deliver(parent: &mut MemFrame<'_>, size: f64) {
+    match parent {
+        MemFrame::Array { acc, .. } => *acc += size,
+        MemFrame::Object { acc, key, .. } => *acc += *key + size,
+    }
+}
+
+/// Closes the top frame; returns the walk's result when it was the root, else hands the
+/// container's size to its parent.
+#[inline(always)]
+fn mem_pop(
+    stack: &mut [std::mem::MaybeUninit<MemFrame<'_>>; MEM_WALK_DEPTH],
+    len: &mut usize,
+) -> Option<f64> {
+    *len -= 1;
+    // Safety: stack[*len] was initialised; MemFrame owns nothing to drop
+    let size = match unsafe { stack[*len].assume_init_ref() } {
+        MemFrame::Array { layout, acc, .. } | MemFrame::Object { layout, acc, .. } => {
+            *layout + *acc
+        }
+    };
+    if *len == 0 {
+        Some(size)
+    } else {
+        // Safety: stack[..*len] are initialised
+        mem_deliver(unsafe { stack[*len - 1].assume_init_mut() }, size);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,6 +1445,89 @@ mod tests {
                 (mem::size_of::<usize>()
                     + ((a.capacity() as usize * mem::size_of::<i32>() + 7) & !7))
                     as f64
+            );
+        }
+    }
+
+    /// Recursive reference for the explicit-stack walk: the definition `IArray::mem_allocated` /
+    /// `IObject::mem_allocated` had before EXP-043b.
+    fn mem_reference(v: &IValue) -> f64 {
+        match v.type_() {
+            ValueType::Array => match v.as_array().unwrap().mem_walk_parts() {
+                None => 0.0,
+                Some((layout, items)) => {
+                    layout
+                        + items
+                            .map(|s| s.iter().map(mem_reference).sum::<f64>())
+                            .unwrap_or(0.0)
+                }
+            },
+            ValueType::Object => {
+                let o = v.as_object().unwrap();
+                match o.mem_walk_layout() {
+                    None => 0.0,
+                    Some(layout) => {
+                        layout
+                            + o.iter()
+                                .map(|(k, v)| k.mem_allocated() + mem_reference(v))
+                                .sum::<f64>()
+                    }
+                }
+            }
+            _ => v.mem_allocated(),
+        }
+    }
+
+    #[test]
+    fn mem_walk_matches_the_recursive_walk() {
+        let mut docs: Vec<IValue> = [
+            include_str!("../benches/fixtures/10items-2875.json"),
+            include_str!("../benches/fixtures/pass-jsonsl-yelp.json"),
+            include_str!("../benches/fixtures/pass-jsonsl-yahoo2.json"),
+            include_str!("../benches/fixtures/homogeneous_integer_arrays.json"),
+            include_str!("../benches/fixtures/session-write.json"),
+            r#"{"a":"","b":"1234567","c":"12345678","d":[{},[],null,true,1,1.5,-3,"x"],"e":{"f":{"g":[[[]]]}}}"#,
+            r#"[]"#,
+            r#"{}"#,
+            r#"[1.5,2.5,3.25]"#,
+        ]
+        .iter()
+        .map(|t| serde_json::from_str::<IValue>(t).unwrap())
+        .collect();
+        // Nesting around the stack depth (32) and well past it, alternating objects and arrays,
+        // with heap and inline strings, numbers, a typed array at the bottom and empty containers.
+        for depth in [1usize, 2, 31, 32, 33, 34, 64, 100] {
+            let mut v = IValue::from(IArray::try_from(vec![1.5f64, 2.5]).unwrap());
+            for d in 0..depth {
+                if d % 2 == 0 {
+                    let mut o = IObject::new();
+                    o.insert(format!("key-{d}-long-enough"), v).unwrap();
+                    o.insert("s", IValue::from(format!("heap string value {d}")))
+                        .unwrap();
+                    o.insert("n", IValue::from(1.25 * d as f64)).unwrap();
+                    o.insert("e", IObject::new()).unwrap();
+                    o.insert("a", IArray::new()).unwrap();
+                    v = o.into();
+                } else {
+                    let mut a = IArray::new();
+                    a.push(IValue::from(d as u64 * 1_000_000_007)).unwrap();
+                    a.push(v).unwrap();
+                    a.push(IValue::NULL).unwrap();
+                    a.push(IValue::from("x")).unwrap();
+                    v = a.into();
+                }
+            }
+            docs.push(v);
+        }
+        for v in &docs {
+            let alone = v.mem_allocated();
+            assert_eq!(alone.to_bits(), mem_reference(v).to_bits());
+            // A live twin shares the strings (owner count 2): fractional shares.
+            let twin = v.clone();
+            assert_eq!(v.mem_allocated().to_bits(), mem_reference(v).to_bits());
+            assert_eq!(
+                twin.mem_allocated().to_bits(),
+                mem_reference(&twin).to_bits()
             );
         }
     }

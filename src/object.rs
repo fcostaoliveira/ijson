@@ -1004,17 +1004,15 @@ impl IObject {
         }
     }
 
-    pub(crate) fn mem_allocated(&self) -> f64 {
+    /// The object's own allocation in bytes for the explicit-stack walk in
+    /// `IValue::mem_allocated`, or `None` for a static object.
+    pub(crate) fn mem_walk_layout(&self) -> Option<f64> {
         if self.is_static() {
-            0.0
+            None
         } else {
             // Layout of a live object's own capacity; it allocated successfully, so
             // recomputing its layout cannot fail.
-            Self::layout(self.capacity()).unwrap().size() as f64
-                + self
-                    .iter()
-                    .map(|(k, v)| k.mem_allocated() + v.mem_allocated_child())
-                    .sum::<f64>()
+            Some(Self::layout(self.capacity()).unwrap().size() as f64)
         }
     }
 }
