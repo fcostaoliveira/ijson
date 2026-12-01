@@ -260,27 +260,48 @@ where
 /// serde_json's `format_escaped_str_contents`, with the same formatter calls:
 /// each maximal clean run as one `write_string_fragment` (never empty), each
 /// byte that needs escaping as one `write_char_escape`.
+///
+/// The word scan only looks for the first byte that needs escaping. Most
+/// strings have none and are written in one call; a string that has one goes
+/// to [`write_escaped_tail`], serde_json's byte loop, out of line.
 #[inline]
 fn write_str_contents<W, F>(w: &mut W, f: &mut F, s: &str) -> io::Result<()>
 where
     W: ?Sized + io::Write,
     F: ?Sized + Formatter,
 {
+    match find_escape(s.as_bytes(), 0) {
+        None if s.is_empty() => Ok(()),
+        None => f.write_string_fragment(w, s),
+        Some(i) => write_escaped_tail(w, f, s, i),
+    }
+}
+
+/// The rest of [`write_str_contents`] from the first byte that needs
+/// escaping, at `first`: one byte at a time through a table, as serde_json
+/// does, so an escape-dense string costs what it costs there.
+#[cold]
+#[inline(never)]
+fn write_escaped_tail<W, F>(w: &mut W, f: &mut F, s: &str, first: usize) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+    F: ?Sized + Formatter,
+{
     let bytes = s.as_bytes();
     let mut start = 0;
-    let mut next = find_escape(bytes, 0);
-    while let Some(i) = next {
-        if start < i {
-            // Safety: `start` and `i` are 0, the length, or the index of an
-            // ASCII byte (or one past it), so both are char boundaries.
-            f.write_string_fragment(w, unsafe { s.get_unchecked(start..i) })?;
+    let mut i = first;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if NEEDS_ESCAPE[b as usize] {
+            if start < i {
+                // Safety: `start` and `i` are 0, the length, or the index of
+                // an ASCII byte (or one past it), so both are char boundaries.
+                f.write_string_fragment(w, unsafe { s.get_unchecked(start..i) })?;
+            }
+            f.write_char_escape(w, char_escape(b))?;
+            start = i + 1;
         }
-        f.write_char_escape(w, char_escape(bytes[i]))?;
-        start = i + 1;
-        // Escapes tend to cluster (`\r\n`, escaped quotes around words): look
-        // at the next few bytes one by one before going back to the word scan,
-        // so an escape-dense string costs what serde_json's byte loop costs.
-        next = find_escape_after_escape(bytes, start);
+        i += 1;
     }
     if start < bytes.len() {
         // Safety: as above.
@@ -288,6 +309,17 @@ where
     }
     Ok(())
 }
+
+/// [`needs_escape`] as a table.
+static NEEDS_ESCAPE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = needs_escape(b as u8);
+        b += 1;
+    }
+    t
+};
 
 /// The escape serde_json's `ESCAPE` table assigns to a byte that needs one.
 #[inline]
@@ -307,7 +339,7 @@ fn char_escape(byte: u8) -> CharEscape {
 /// Whether a byte needs escaping inside a JSON string: exactly the non-zero
 /// entries of serde_json's `ESCAPE` table.
 #[inline(always)]
-fn needs_escape(b: u8) -> bool {
+const fn needs_escape(b: u8) -> bool {
     b < 0x20 || b == b'"' || b == b'\\'
 }
 
@@ -334,28 +366,6 @@ fn load_le(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0u8; 8];
     word.copy_from_slice(&bytes[at..at + 8]);
     u64::from_le_bytes(word)
-}
-
-/// Bytes checked one at a time after an escape before the word scan resumes.
-const NEAR: usize = 8;
-
-/// [`find_escape`] for the bytes after an escape: the first [`NEAR`] bytes
-/// one at a time, then the word scan.
-#[inline]
-fn find_escape_after_escape(bytes: &[u8], from: usize) -> Option<usize> {
-    let near = bytes.len().min(from + NEAR);
-    let mut i = from;
-    while i < near {
-        if needs_escape(bytes[i]) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    if near == bytes.len() {
-        None
-    } else {
-        find_escape(bytes, near)
-    }
 }
 
 /// Index of the first byte at or after `from` that needs escaping.
@@ -431,11 +441,6 @@ mod tests {
                             find_escape(&v, from),
                             expected,
                             "len {len} pos {pos} from {from}"
-                        );
-                        assert_eq!(
-                            find_escape_after_escape(&v, from),
-                            expected,
-                            "near: len {len} pos {pos} from {from}"
                         );
                     }
                 }
