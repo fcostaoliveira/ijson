@@ -135,11 +135,6 @@ impl<'a> SplitHeader<'a> {
         self.find_bucket_impl::<true, IString>(key)
     }
 
-    // Probe with a borrowed `&str`: no interning, no cache guard, no temporary `IString`.
-    fn find_bucket_str(&self, key: &str) -> Result<u32, u32> {
-        self.find_bucket_impl::<true, str>(key)
-    }
-
     // Unique entries still need collision handling, but no equality checks.
     fn find_bucket_impl<const CHECK_DUPLICATES: bool, K: ProbeKey + ?Sized>(
         &self,
@@ -195,23 +190,23 @@ impl<'a> SplitHeader<'a> {
     // bucket finds the same entry, because every key lies between its home bucket and the
     // next empty bucket; it only gives up the early exit on a miss. Callers that insert
     // need `find_bucket`'s vacant position and keep using it.
-    fn find_occupied(&self, key: &IString) -> Option<u32> {
+    fn find_occupied<K: ProbeKey + ?Sized>(&self, key: &K) -> Option<u32> {
         if !has_table(self.cap) {
             return self
                 .items
                 .iter()
-                .position(|kvp| &kvp.key == key)
+                .position(|kvp| key.matches(&kvp.key))
                 .map(|i| i as u32);
         }
         let hash_cap = hash_capacity(self.cap);
-        let mut bucket = hash_bucket(key, hash_cap);
+        let mut bucket = key.probe_bucket(hash_cap);
         unsafe {
             for _ in 0..hash_cap {
                 let index = *self.table.get_unchecked(bucket);
                 if index == u32::MAX {
                     return None;
                 }
-                if &self.items.get_unchecked(index as usize).key == key {
+                if key.matches(&self.items.get_unchecked(index as usize).key) {
                     return Some(bucket as u32);
                 }
                 bucket += 1;
@@ -1221,7 +1216,7 @@ impl ObjectIndex for &str {
             return None;
         }
         let hd = v.header().split();
-        if let Ok(bucket) = hd.find_bucket_str(self) {
+        if let Some(bucket) = hd.find_occupied(self) {
             // Safety: Bucket index is valid
             unsafe {
                 let index = if has_table(hd.cap) {
@@ -1243,7 +1238,7 @@ impl ObjectIndex for &str {
         } else {
             // Safety: not static
             let hd = unsafe { v.header_mut().split_mut() };
-            if let Ok(bucket) = hd.as_ref().find_bucket_str(self) {
+            if let Some(bucket) = hd.as_ref().find_occupied(self) {
                 // Safety: Bucket index is valid
                 unsafe {
                     let index = if has_table(hd.cap) {
@@ -1274,7 +1269,7 @@ impl ObjectIndex for &str {
             // Safety: not static
             let mut hd = unsafe { v.header_mut() };
             let mut split = hd.reborrow().split_mut();
-            if let Ok(bucket) = split.as_ref().find_bucket_str(self) {
+            if let Some(bucket) = split.as_ref().find_occupied(self) {
                 // Safety: Bucket index is valid
                 unsafe {
                     split.remove_bucket(bucket);
