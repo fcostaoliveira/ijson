@@ -313,13 +313,19 @@ impl IString {
     /// `new_inline_string` zeroes the unused bytes. 0 is never the word of an `IString`.
     #[inline]
     pub(crate) fn inline_word_of(s: &str) -> usize {
-        if s.is_empty() || !can_inline_string(s) {
+        let b = s.as_bytes();
+        if b.is_empty() || !can_inline_string(s) {
             return 0;
         }
-        // Safety: non-empty, at most 7 bytes, valid UTF-8. An inline string owns no allocation,
-        // and `ManuallyDrop` keeps it from being dropped at all.
-        let tmp = mem::ManuallyDrop::new(unsafe { Self::new_inline_string(s) });
-        tmp.0.ptr_usize()
+        // The word `new_inline_string` builds, without its stack buffer and variable-length
+        // copy: the length byte, then the bytes, in memory order (little-endian assembly, then
+        // reinterpreted in native order), plus the tag.
+        let mut le: u64 = ((b.len() as u64) << TAG_SIZE_BITS) & 0xFF;
+        for (i, &c) in b.iter().enumerate() {
+            le |= (c as u64) << (8 * (i + 1));
+        }
+        let data = usize::from_ne_bytes((le as usize).to_le_bytes());
+        data.wrapping_add(TypeTag::InlineString as usize)
     }
 
     /// This string's tagged word (pointer or inline bytes), for identity comparisons.
@@ -722,6 +728,20 @@ mod tests {
             "Expected zero allocations, but {} occurred",
             alloc_info.num_allocs()
         );
+    }
+
+    #[test]
+    fn inline_word_of_matches_the_interned_word() {
+        for s in [
+            "", "a", "ab", "qty", "name", "items", "vendor", "abcdefg", "abcdefgh", "é", "ñame",
+        ] {
+            let want = if !s.is_empty() && s.len() <= INLINE_STRING_MAX_LEN {
+                IString::intern(s).raw_word()
+            } else {
+                0
+            };
+            assert_eq!(IString::inline_word_of(s), want, "{s:?}");
+        }
     }
 
     #[test]

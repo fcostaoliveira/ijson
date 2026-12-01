@@ -1366,75 +1366,57 @@ mod tests_defrag {
         ]
         .iter()
         .map(|s| s.to_string())
-        .chain((0..6).map(|i| format!("a_longer_key_{i}")))
+        .chain((0..16).map(|i| format!("a_longer_key_{i}")))
         .collect();
-        let absent = ["nam", "names", "", "qtx", "a_longer_key_9", "rating_"];
-        let check = |obj: &mut IValue, stage: &str| {
+        let absent = ["nam", "names", "", "qtx", "a_longer_key_99", "rating_"];
+        let check = |obj: &mut IValue, n: usize, stage: &str| {
             let o = obj.as_object_mut().unwrap();
-            for (i, k) in keys.iter().enumerate() {
+            for (i, k) in keys.iter().take(n).enumerate() {
                 assert_eq!(
                     o.get(k.as_str()).and_then(IValue::to_i64),
                     Some(i as i64),
-                    "{stage}: get {k}"
+                    "{stage} {n}: get {k}"
                 );
+                let ik = IString::intern(k);
                 assert_eq!(
-                    o.get(&IString::intern(k)).and_then(IValue::to_i64),
+                    o.get(&ik).and_then(IValue::to_i64),
                     Some(i as i64),
-                    "{stage}: get IString {k}"
+                    "{stage} {n}: get IString {k}"
                 );
-                assert!(o.get_mut(k.as_str()).is_some(), "{stage}: get_mut {k}");
+                assert!(o.get_mut(k.as_str()).is_some(), "{stage} {n}: get_mut {k}");
             }
-            for k in absent {
-                assert!(o.get(k).is_none(), "{stage}: absent {k:?}");
+            for k in absent
+                .iter()
+                .copied()
+                .chain(keys.iter().skip(n).map(String::as_str))
+            {
+                assert!(o.get(k).is_none(), "{stage} {n}: absent {k:?}");
                 assert!(
                     o.get(&IString::intern(k)).is_none(),
-                    "{stage}: absent IString {k:?}"
+                    "{stage} {n}: absent IString {k:?}"
                 );
             }
         };
-        for n in [4, keys.len()] {
-            // 4 keys: no hash table (scan); 14 keys: hash table.
+        // 4 keys: no hash table (scan); 12 and 16: table, word scan first; 24: table only.
+        for n in [4, 12, 16, keys.len()] {
             let mut obj = IObject::new();
             for (i, k) in keys.iter().take(n).enumerate() {
                 obj.insert(k.as_str(), IValue::from(i as i64));
             }
-            let keys_n = keys.len();
             let mut v: IValue = obj.into();
-            if n == keys_n {
-                check(&mut v, "before defrag");
-            }
+            check(&mut v, n, "before defrag");
             let mut d = v.clone().defrag(&mut DummyDefragAllocator);
             assert_eq!(v, d);
-            if n == keys_n {
-                check(&mut d, "after defrag");
-            } else {
-                let o = d.as_object_mut().unwrap();
-                for (i, k) in keys.iter().take(n).enumerate() {
-                    assert_eq!(
-                        o.get(k.as_str()).and_then(IValue::to_i64),
-                        Some(i as i64),
-                        "small: get {k}"
-                    );
-                    assert_eq!(
-                        o.remove(k.as_str()).map(|v| v.to_i64()),
-                        Some(Some(i as i64)),
-                        "small: remove {k}"
-                    );
-                }
-                assert!(o.is_empty());
+            check(&mut d, n, "after defrag");
+            let o = d.as_object_mut().unwrap();
+            for (i, k) in keys.iter().take(n).enumerate().rev() {
+                assert_eq!(
+                    o.remove(k.as_str()).and_then(|v| v.to_i64()),
+                    Some(i as i64),
+                    "{n}: remove {k}"
+                );
             }
-            // Removal by &str on the defragged table object.
-            if n == keys_n {
-                let o = d.as_object_mut().unwrap();
-                for (i, k) in keys.iter().enumerate().rev() {
-                    assert_eq!(
-                        o.remove(k.as_str()).and_then(|v| v.to_i64()),
-                        Some(i as i64),
-                        "remove {k}"
-                    );
-                }
-                assert!(o.is_empty());
-            }
+            assert!(o.is_empty());
         }
     }
 

@@ -67,6 +67,10 @@ struct KeyValuePair {
 /// Objects with capacity at or below this threshold store no hash table.
 const SMALL_OBJECT_THRESHOLD: u32 = 8;
 
+/// Table-mode objects with at most this many items are scanned by tagged word for an inline
+/// `&str` probe before the hashed probe (`SplitHeader::find_item_str`).
+const WORD_SCAN_MAX_ITEMS: usize = 16;
+
 /// Whether an object of this capacity carries a hash table.
 fn has_table(cap: u32) -> bool {
     cap > SMALL_OBJECT_THRESHOLD
@@ -217,6 +221,30 @@ impl<'a> SplitHeader<'a> {
         }
         Err(u32::MAX)
     }
+    // Item index holding a `&str` probe. In table mode, when the probe is an inline string and
+    // the object has at most `WORD_SCAN_MAX_ITEMS` items, scan the items comparing tagged words
+    // first: no SipHash and no division. Keys are unique by content, so a word match is the key.
+    // Without a match, fall back to the hashed probe, which also finds a short key that is
+    // resident as a heap string (re-allocated by defrag) and handles misses.
+    #[inline]
+    fn find_item_str(&self, probe: &StrProbe<'_>) -> Option<usize> {
+        if !has_table(self.cap) {
+            return self.find_occupied(probe).map(|i| i as usize);
+        }
+        if probe.inline_word != 0 && self.items.len() <= WORD_SCAN_MAX_ITEMS {
+            if let Some(i) = self
+                .items
+                .iter()
+                .position(|kvp| kvp.key.raw_word() == probe.inline_word)
+            {
+                return Some(i);
+            }
+        }
+        // Safety: the bucket returned by `find_occupied` is valid and occupied.
+        self.find_occupied(probe)
+            .map(|bucket| unsafe { *self.table.get_unchecked(bucket as usize) as usize })
+    }
+
     // Lookup-only probe: the bucket (table mode) or item index (no-table mode) holding `key`.
     //
     // Unlike `find_bucket`, it never hashes a resident key. Robin Hood's early exit (stop at
@@ -1251,43 +1279,22 @@ impl ObjectIndex for &str {
             return None;
         }
         let hd = v.header().split();
-        if let Some(bucket) = hd.find_occupied(&StrProbe::new(self)) {
-            // Safety: Bucket index is valid
-            unsafe {
-                let index = if has_table(hd.cap) {
-                    *hd.table.get_unchecked(bucket as usize) as usize
-                } else {
-                    bucket as usize
-                };
-                let item = hd.items.get_unchecked(index);
-                Some((&item.key, &item.value))
-            }
-        } else {
-            None
-        }
+        let index = hd.find_item_str(&StrProbe::new(self))?;
+        // Safety: the index is in bounds
+        let item = unsafe { hd.items.get_unchecked(index) };
+        Some((&item.key, &item.value))
     }
 
     fn index_into_mut(self, v: &mut IObject) -> Option<(&IString, &mut IValue)> {
         if v.is_empty() {
-            None
-        } else {
-            // Safety: not static
-            let hd = unsafe { v.header_mut().split_mut() };
-            if let Some(bucket) = hd.as_ref().find_occupied(&StrProbe::new(self)) {
-                // Safety: Bucket index is valid
-                unsafe {
-                    let index = if has_table(hd.cap) {
-                        *hd.table.get_unchecked(bucket as usize) as usize
-                    } else {
-                        bucket as usize
-                    };
-                    let item = hd.items.get_unchecked_mut(index);
-                    Some((&item.key, &mut item.value))
-                }
-            } else {
-                None
-            }
+            return None;
         }
+        // Safety: not static
+        let hd = unsafe { v.header_mut().split_mut() };
+        let index = hd.as_ref().find_item_str(&StrProbe::new(self))?;
+        // Safety: the index is in bounds
+        let item = unsafe { hd.items.get_unchecked_mut(index) };
+        Some((&item.key, &mut item.value))
     }
 
     fn index_or_insert(self, v: &mut IObject) -> &mut IValue {
