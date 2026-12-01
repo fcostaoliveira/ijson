@@ -1315,7 +1315,7 @@ impl IArray {
             let layout_size = Self::layout(self.capacity(), tag).unwrap().size();
             let contained_size = self
                 .as_slice_of::<IValue>()
-                .map(|slice| slice.iter().map(IValue::mem_allocated).sum::<f64>())
+                .map(|slice| slice.iter().map(IValue::mem_allocated_child).sum::<f64>())
                 .unwrap_or(0.0);
             layout_size as f64 + contained_size
         }

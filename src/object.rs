@@ -1013,7 +1013,7 @@ impl IObject {
             Self::layout(self.capacity()).unwrap().size() as f64
                 + self
                     .iter()
-                    .map(|(k, v)| k.mem_allocated() + v.mem_allocated())
+                    .map(|(k, v)| k.mem_allocated() + v.mem_allocated_child())
                     .sum::<f64>()
         }
     }

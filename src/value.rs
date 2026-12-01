@@ -368,6 +368,21 @@ impl IValue {
         }
     }
 
+    /// [`mem_allocated`](Self::mem_allocated) of a child inside a container walk: scalars are
+    /// computed in place and only arrays and objects recurse, so a leaf costs no call. Each case
+    /// is the same expression as in `mem_allocated`, so the result is bit-identical.
+    #[inline(always)]
+    pub(crate) fn mem_allocated_child(&self) -> f64 {
+        use ValueType::*;
+        match self.type_() {
+            Null | Bool => 0.0,
+            // Safety: We checked the type
+            Number => unsafe { self.as_number_unchecked() }.mem_allocated() as f64,
+            String => unsafe { self.as_string_unchecked() }.mem_allocated(),
+            Array | Object => self.mem_allocated(),
+        }
+    }
+
     /// Indexes into this value with a number or string.
     /// Panics if the value is not an array or object.
     /// Panics if attempting to index an array with a string.
