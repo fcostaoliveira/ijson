@@ -216,7 +216,7 @@ impl<D: StringDictionary> StreamEncoder<D> {
             value,
             strings: &encoder,
         };
-        ciborium::into_writer(&cbor, out).expect("write to Vec never fails");
+        ciborium::into_writer(&cbor, super::VecSink(out)).expect("write to Vec never fails");
         DocUse {
             defs: self.stats.defs - defs,
             refs: self.stats.refs - refs,

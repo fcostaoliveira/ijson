@@ -127,6 +127,64 @@ impl std::error::Error for CborDecodeError {}
 
 // ── Encode ────────────────────────────────────────────────────────────────────
 
+/// The encoders' output: appends to a `Vec` exactly as `Vec<u8>`'s own `Write` does (same bytes,
+/// same `reserve` calls, so the same capacity growth), but copies the short writes that make up
+/// most of a CBOR document (heads of 1 to 9 bytes, short strings) with inline stores instead of
+/// one `memcpy` call each.
+pub(crate) struct VecSink<'a>(pub(crate) &'a mut Vec<u8>);
+
+impl std::io::Write for VecSink<'_> {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let n = data.len();
+        let out = &mut *self.0;
+        if n > 16 {
+            out.extend_from_slice(data);
+            return Ok(());
+        }
+        out.reserve(n);
+        // SAFETY: `reserve(n)` made room for `n` more bytes after `len`. Every read below stays
+        // within `data` (each pair of copies overlaps instead of reading past `n`) and every write
+        // within the `n` reserved bytes; `u8` needs no alignment, so unaligned accesses are used.
+        unsafe {
+            let len = out.len();
+            let dst = out.as_mut_ptr().add(len);
+            let src = data.as_ptr();
+            if n >= 8 {
+                let head = src.cast::<u64>().read_unaligned();
+                let tail = src.add(n - 8).cast::<u64>().read_unaligned();
+                dst.cast::<u64>().write_unaligned(head);
+                dst.add(n - 8).cast::<u64>().write_unaligned(tail);
+            } else if n >= 4 {
+                let head = src.cast::<u32>().read_unaligned();
+                let tail = src.add(n - 4).cast::<u32>().read_unaligned();
+                dst.cast::<u32>().write_unaligned(head);
+                dst.add(n - 4).cast::<u32>().write_unaligned(tail);
+            } else if n >= 2 {
+                let head = src.cast::<u16>().read_unaligned();
+                let tail = src.add(n - 2).cast::<u16>().read_unaligned();
+                dst.cast::<u16>().write_unaligned(head);
+                dst.add(n - 2).cast::<u16>().write_unaligned(tail);
+            } else if n == 1 {
+                *dst = *src;
+            }
+            out.set_len(len + n);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Encodes an [`IValue`] tree into CBOR bytes, preserving typed array tags via
 /// RFC 8746.
 pub fn encode(value: &IValue) -> Vec<u8> {
@@ -141,7 +199,7 @@ pub fn encode_into(value: &IValue, out: &mut Vec<u8>) {
         value,
         strings: Inline,
     };
-    ciborium::into_writer(&cbor, out).expect("write to Vec never fails");
+    ciborium::into_writer(&cbor, VecSink(out)).expect("write to Vec never fails");
 }
 
 /// Encodes an [`IValue`] tree as CBOR and then compresses it with zstd (level 3).
@@ -858,6 +916,29 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vec_sink_appends_like_vec() {
+        use std::io::Write as _;
+        let data: Vec<u8> = (0u8..=255).collect();
+        for start_cap in [0usize, 1, 3, 8, 17, 64] {
+            for prefix in [0usize, 1, 5, 9] {
+                for n in 0..=40usize {
+                    for offset in [0usize, 1, 7, 200] {
+                        let piece = &data[offset..offset + n];
+                        let mut expected = Vec::with_capacity(start_cap);
+                        expected.extend_from_slice(&data[..prefix]);
+                        let mut actual = Vec::with_capacity(start_cap);
+                        actual.extend_from_slice(&data[..prefix]);
+                        expected.extend_from_slice(piece);
+                        VecSink(&mut actual).write_all(piece).unwrap();
+                        assert_eq!(actual, expected);
+                        assert_eq!(actual.capacity(), expected.capacity());
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
     use crate::array::ArraySliceRef;
     use crate::IValueDeserSeed;
