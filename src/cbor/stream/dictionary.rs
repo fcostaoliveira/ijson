@@ -1,5 +1,6 @@
 use std::num::NonZeroUsize;
 
+use hashbrown::hash_map::Entry;
 use hashbrown::HashMap;
 
 use super::{next_buckets, table_alloc_bytes, table_bytes, AddressTable, Slot};
@@ -50,6 +51,20 @@ impl<'a> From<&'a IString> for StreamString<'a> {
     }
 }
 
+/// Outcome of [`StringDictionary::get_or_define`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// Registered earlier: its ID and its length when registered.
+    Known(u32, usize),
+    /// Absent and now registered under the given ID.
+    Defined,
+    /// Absent and not eligible for a definition.
+    Ineligible,
+    /// Absent and eligible, but the budget refused the definition.
+    Refused,
+}
+
 /// String identity and storage used by a stream encoder.
 ///
 /// Entries must retain their identity until `clear`. `insert` must account for all
@@ -76,6 +91,30 @@ pub trait StringDictionary {
     /// Inserts an absent string if its peak allocation fits `budget`.
     /// A refusal must leave the dictionary unchanged.
     fn insert(&mut self, string: &StreamString<'_>, id: u32, budget: usize) -> bool;
+
+    /// `get`, then, when absent, `may_define`, `can_define`, a length that fits a u32
+    /// and `insert`, in one call. Overrides must keep that order of outcomes.
+    #[doc(hidden)]
+    fn get_or_define(
+        &mut self,
+        string: &StreamString<'_>,
+        id: u32,
+        budget: usize,
+        may_define: bool,
+    ) -> Lookup {
+        if let Some((id, len)) = self.get(string) {
+            return Lookup::Known(id, len);
+        }
+        if !may_define || !self.can_define(string) || u32::try_from(string.as_str().len()).is_err()
+        {
+            return Lookup::Ineligible;
+        }
+        if self.insert(string, id, budget) {
+            Lookup::Defined
+        } else {
+            Lookup::Refused
+        }
+    }
 }
 
 impl<D: StringDictionary + ?Sized> StringDictionary for Box<D> {
@@ -93,6 +132,15 @@ impl<D: StringDictionary + ?Sized> StringDictionary for Box<D> {
     }
     fn insert(&mut self, string: &StreamString<'_>, id: u32, budget: usize) -> bool {
         (**self).insert(string, id, budget)
+    }
+    fn get_or_define(
+        &mut self,
+        string: &StreamString<'_>,
+        id: u32,
+        budget: usize,
+        may_define: bool,
+    ) -> Lookup {
+        (**self).get_or_define(string, id, budget, may_define)
     }
 }
 
@@ -161,6 +209,40 @@ impl StringDictionary for AddressDictionary {
         }
         self.entries.insert(address.get(), Slot { id, len });
         true
+    }
+
+    /// One hash and probe per occurrence: a definition reuses the probe of its miss.
+    fn get_or_define(
+        &mut self,
+        string: &StreamString<'_>,
+        id: u32,
+        budget: usize,
+        may_define: bool,
+    ) -> Lookup {
+        let Some((address, owners)) = string.identity() else {
+            return Lookup::Ineligible;
+        };
+        // Read before the entry borrows the table; finding an entry does not change it.
+        let has_room = self.has_room(budget);
+        match self.entries.entry(address.get()) {
+            Entry::Occupied(slot) => {
+                let slot = slot.get();
+                Lookup::Known(slot.id, slot.len as usize)
+            }
+            Entry::Vacant(vacant) => {
+                if !may_define || owners < 2 {
+                    return Lookup::Ineligible;
+                }
+                let Ok(len) = u32::try_from(string.as_str().len()) else {
+                    return Lookup::Ineligible;
+                };
+                if !has_room {
+                    return Lookup::Refused;
+                }
+                vacant.insert(Slot { id, len });
+                Lookup::Defined
+            }
+        }
     }
 }
 

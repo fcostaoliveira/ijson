@@ -31,6 +31,7 @@ use crate::{CborDecodeError, IString, IValue};
 
 mod dictionary;
 pub use dictionary::{AddressDictionary, ContentDictionary, StreamString, StringDictionary};
+use dictionary::Lookup;
 
 /// The encoder as the serializers see it, borrowed for one string at a time.
 pub(super) type EncoderCell<'a, D = AddressDictionary> = RefCell<&'a mut StreamEncoder<D>>;
@@ -300,39 +301,36 @@ impl<D: StringDictionary> StreamEncoder<D> {
             // The empty string and strings kept inside their handle, all below `MIN_DEFINED_LEN`.
             return Choice::Text;
         }
-        if let Some((id, defined_len)) = self.table.get(string) {
-            // Times a registered address belonged to a string of another length, which
-            // means its string was freed and the address reused. Each one poisons the
-            // encoder: that string and every later one is written inline. Zero proves
-            // nothing about lifetime safety: a string of the same length
-            // at a reused address goes unnoticed.
-            // only a length change shows a recycled address; an equal length is
-            // prevented by the caller keeping the allocation alive, never by this check.
-            if defined_len != len {
-                self.poisoned = true;
+        // Cumulative definition positions must remain representable in a u32 stream header.
+        let may_define = self.stats.defs < u64::from(u32::MAX);
+        let id = self.next_id();
+        match self.table.get_or_define(string, id, self.budget, may_define) {
+            Lookup::Known(id, defined_len) => {
+                // Times a registered address belonged to a string of another length, which
+                // means its string was freed and the address reused. Each one poisons the
+                // encoder: that string and every later one is written inline. Zero proves
+                // nothing about lifetime safety: a string of the same length
+                // at a reused address goes unnoticed.
+                // only a length change shows a recycled address; an equal length is
+                // prevented by the caller keeping the allocation alive, never by this check.
+                if defined_len != len {
+                    self.poisoned = true;
+                    return Choice::Text;
+                }
+                self.stats.refs += 1;
+                // Text of 8 or more bytes takes at least 9; a reference takes its tag and at most 5.
+                self.stats.saved_bytes +=
+                    cbor_head_len(len as u64) + len as u64 - 1 - cbor_head_len(u64::from(id));
+                return Choice::Reference(id);
+            }
+            // Occurrences left inline because the string was not eligible or could not be represented.
+            Lookup::Ineligible => return Choice::Text,
+            // Occurrences left inline because the table had no room.
+            Lookup::Refused => {
+                self.reset_pending = !self.table.is_empty();
                 return Choice::Text;
             }
-            self.stats.refs += 1;
-            // Text of 8 or more bytes takes at least 9; a reference takes its tag and at most 5.
-            self.stats.saved_bytes +=
-                cbor_head_len(len as u64) + len as u64 - 1 - cbor_head_len(u64::from(id));
-            return Choice::Reference(id);
-        }
-        // Cumulative definition positions must remain representable in a u32 stream header.
-        if self.stats.defs >= u64::from(u32::MAX) {
-            return Choice::Text;
-        }
-        if !self.table.can_define(string) {
-            return Choice::Text;
-        }
-        // Occurrences left inline because the table had no room or could not represent the string.
-        if u32::try_from(len).is_err() {
-            return Choice::Text;
-        }
-        let id = self.next_id();
-        if !self.table.insert(string, id, self.budget) {
-            self.reset_pending = !self.table.is_empty();
-            return Choice::Text;
+            Lookup::Defined => {}
         }
         self.stats.defs += 1;
         self.stats.def_bytes += len as u64;
@@ -387,7 +385,8 @@ pub(super) fn serialize_string<S: serde::Serializer, D: StringDictionary>(
 ) -> Result<S::Ok, S::Error> {
     // The choice is made, and a definition registered, right before the bytes are
     // written, and no borrow is held while they are.
-    let choice = encoder.borrow_mut().choose(&string.into());
+    let string: StreamString<'_> = string.into();
+    let choice = encoder.borrow_mut().choose(&string);
     serialize_choice(choice, string.as_str(), serializer)
 }
 
@@ -546,6 +545,62 @@ mod tests {
             "model {model_peak} far above actual {peak}"
         );
         assert!(final_bytes <= peak);
+    }
+
+    /// The address table's one-probe `get_or_define` against the trait's default
+    /// (`get`, `can_define`, `insert`) over budgets that refuse, reset and grow.
+    #[test]
+    fn single_probe_definitions_match_the_split_lookup() {
+        struct Split(AddressDictionary);
+        impl StringDictionary for Split {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn clear(&mut self) {
+                self.0.clear();
+            }
+            fn get(&self, string: &StreamString<'_>) -> Option<(u32, usize)> {
+                self.0.get(string)
+            }
+            fn can_define(&self, string: &StreamString<'_>) -> bool {
+                self.0.can_define(string)
+            }
+            fn insert(&mut self, string: &StreamString<'_>, id: u32, budget: usize) -> bool {
+                self.0.insert(string, id, budget)
+            }
+        }
+        let texts: Vec<String> = (0..300)
+            .map(|i| format!("shared string number {i:04}"))
+            .collect();
+        let documents: Vec<IValue> = texts
+            .chunks(37)
+            .map(|chunk| {
+                let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                let mut items: Vec<IValue> = vec![shared_array(&refs)];
+                // Single-owner and short strings stay text on both sides.
+                items.push(IString::from(format!("single owner {}", chunk[0])).into());
+                items.push(IString::from("short").into());
+                IValue::from(IArray::try_from(items).unwrap())
+            })
+            .collect();
+        for budget in [usize::MAX, 1 << 20, 700, 64] {
+            let config = StreamEncoderConfig {
+                table_budget_bytes: budget,
+            };
+            let mut one = StreamEncoder::new(config);
+            let mut split = StreamEncoder::with_dictionary(config, Split(AddressDictionary::default()));
+            for _ in 0..3 {
+                for document in &documents {
+                    assert_eq!(one.reset_if_needed(), split.reset_if_needed());
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    assert_eq!(one.encode_into(&mut a, document), split.encode_into(&mut b, document));
+                    assert_eq!(a, b);
+                    assert_eq!(one.stats(), split.stats());
+                    assert_eq!(one.next_id(), split.next_id());
+                    assert_eq!(one.table.used_bytes(), split.table.0.used_bytes());
+                }
+            }
+        }
     }
 
     #[test]
