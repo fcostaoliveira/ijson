@@ -1124,107 +1124,124 @@ fn mem_open(v: &IValue) -> Result<MemFrame<'_>, f64> {
     }
 }
 
-/// `mem_allocated` of an array or object without recursion: a fixed stack of open containers
-/// (no heap), scalars summed in place. Every container sums its children in order from -0.0 and
-/// adds the sum to its own allocation, and an object member is `key + value`, exactly as the
-/// recursive `IArray::mem_allocated` / `IObject::mem_allocated`, so the result is bit-identical.
+/// Where [`mem_run`] stopped: at a container child (with the frame's state to resume), or at the
+/// end of the container (with its complete size).
+enum MemStep<'a> {
+    Descend(&'a IValue, MemFrame<'a>),
+    Done(f64),
+}
+
+/// Runs one open container in a tight loop, with its iterator and sum in registers, until it
+/// meets a child that is itself a container or runs out of children.
+#[inline(always)]
+fn mem_run(frame: MemFrame<'_>) -> MemStep<'_> {
+    match frame {
+        MemFrame::Array {
+            mut items,
+            layout,
+            mut acc,
+        } => {
+            while let Some(v) = items.next() {
+                match v.type_() {
+                    ValueType::Array | ValueType::Object => {
+                        return MemStep::Descend(v, MemFrame::Array { items, layout, acc })
+                    }
+                    _ => acc += v.mem_allocated_child(),
+                }
+            }
+            MemStep::Done(layout + acc)
+        }
+        MemFrame::Object {
+            mut items,
+            layout,
+            mut acc,
+            ..
+        } => {
+            while let Some((k, v)) = items.next() {
+                match v.type_() {
+                    ValueType::Array | ValueType::Object => {
+                        return MemStep::Descend(
+                            v,
+                            MemFrame::Object {
+                                items,
+                                layout,
+                                acc,
+                                key: k.mem_allocated(),
+                            },
+                        )
+                    }
+                    _ => acc += k.mem_allocated() + v.mem_allocated_child(),
+                }
+            }
+            MemStep::Done(layout + acc)
+        }
+    }
+}
+
+/// Adds a finished container child's size to its parent: an array element, or an object member
+/// as `key + value`.
+#[inline(always)]
+fn mem_add(parent: MemFrame<'_>, size: f64) -> MemFrame<'_> {
+    match parent {
+        MemFrame::Array { items, layout, acc } => MemFrame::Array {
+            items,
+            layout,
+            acc: acc + size,
+        },
+        MemFrame::Object {
+            items,
+            layout,
+            acc,
+            key,
+        } => MemFrame::Object {
+            items,
+            layout,
+            acc: acc + (key + size),
+            key,
+        },
+    }
+}
+
+/// `mem_allocated` of an array or object without recursion. The open container runs in
+/// [`mem_run`] with its state in locals; only its parents wait in a fixed stack (no heap), written
+/// on descent and read on return. Every container sums its children in order from -0.0 and adds
+/// the sum to its own allocation, and an object member is `key + value`, exactly as the recursive
+/// definition, so the result is bit-identical.
 fn mem_walk(root: &IValue) -> f64 {
     let mut stack: [std::mem::MaybeUninit<MemFrame<'_>>; MEM_WALK_DEPTH] =
         [const { std::mem::MaybeUninit::uninit() }; MEM_WALK_DEPTH];
-    match mem_open(root) {
-        Ok(frame) => {
-            stack[0].write(frame);
-        }
+    let mut frame = match mem_open(root) {
+        Ok(frame) => frame,
         Err(size) => return size,
-    }
-    let mut len = 1;
-    loop {
-        // Safety: stack[..len] are initialised
-        let top = unsafe { stack[len - 1].assume_init_mut() };
-        // Next child that is an open container, or a finished value to hand to the parent.
-        let child = match top {
-            MemFrame::Array { items, acc, .. } => match items.next() {
-                Some(v) => match v.type_() {
-                    ValueType::Array | ValueType::Object => v,
-                    _ => {
-                        *acc += v.mem_allocated_child();
-                        continue;
-                    }
-                },
-                None => {
-                    if let Some(size) = mem_pop(&mut stack, &mut len) {
-                        return size;
-                    }
-                    continue;
-                }
-            },
-            MemFrame::Object {
-                items, acc, key, ..
-            } => match items.next() {
-                Some((k, v)) => match v.type_() {
-                    ValueType::Array | ValueType::Object => {
-                        *key = k.mem_allocated();
-                        v
-                    }
-                    _ => {
-                        *acc += k.mem_allocated() + v.mem_allocated_child();
-                        continue;
-                    }
-                },
-                None => {
-                    if let Some(size) = mem_pop(&mut stack, &mut len) {
-                        return size;
-                    }
-                    continue;
-                }
-            },
-        };
-        let size = if len == MEM_WALK_DEPTH {
-            mem_walk(child)
-        } else {
-            match mem_open(child) {
-                Ok(frame) => {
-                    stack[len].write(frame);
-                    len += 1;
-                    continue;
-                }
-                Err(size) => size,
-            }
-        };
-        // Safety: stack[..len] are initialised
-        mem_deliver(unsafe { stack[len - 1].assume_init_mut() }, size);
-    }
-}
-
-/// Adds a finished child's size to its parent frame.
-#[inline(always)]
-fn mem_deliver(parent: &mut MemFrame<'_>, size: f64) {
-    match parent {
-        MemFrame::Array { acc, .. } => *acc += size,
-        MemFrame::Object { acc, key, .. } => *acc += *key + size,
-    }
-}
-
-/// Closes the top frame; returns the walk's result when it was the root, else hands the
-/// container's size to its parent.
-#[inline(always)]
-fn mem_pop(
-    stack: &mut [std::mem::MaybeUninit<MemFrame<'_>>; MEM_WALK_DEPTH],
-    len: &mut usize,
-) -> Option<f64> {
-    *len -= 1;
-    // Safety: stack[*len] was initialised; MemFrame owns nothing to drop
-    let size = match unsafe { stack[*len].assume_init_ref() } {
-        MemFrame::Array { layout, acc, .. } | MemFrame::Object { layout, acc, .. } => {
-            *layout + *acc
-        }
     };
-    if *len == 0 {
-        Some(size)
-    } else {
-        // Safety: stack[..*len] are initialised
-        mem_deliver(unsafe { stack[*len - 1].assume_init_mut() }, size);
-        None
+    let mut len = 0;
+    loop {
+        match mem_run(frame) {
+            MemStep::Descend(child, parent) => {
+                if len == MEM_WALK_DEPTH {
+                    // Deeper than the stack: a nested walk measures the child.
+                    frame = mem_add(parent, mem_walk(child));
+                } else {
+                    match mem_open(child) {
+                        Ok(open) => {
+                            stack[len].write(parent);
+                            len += 1;
+                            frame = open;
+                        }
+                        Err(size) => frame = mem_add(parent, size),
+                    }
+                }
+            }
+            MemStep::Done(size) => {
+                if len == 0 {
+                    return size;
+                }
+                len -= 1;
+                // Safety: stack[len] was written on descent and is read once; MemFrame owns
+                // nothing to drop
+                frame = mem_add(unsafe { stack[len].assume_init_read() }, size);
+            }
+        }
     }
 }
 
