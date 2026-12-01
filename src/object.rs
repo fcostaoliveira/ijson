@@ -67,6 +67,11 @@ struct KeyValuePair {
 /// Objects with capacity at or below this threshold store no hash table.
 const SMALL_OBJECT_THRESHOLD: u32 = 12;
 
+/// `reserve` keeps growth at or below this capacity while every requested field fits it:
+/// the capacity sequence of an object built by insertion is the one of threshold 8, so no
+/// object ends with a larger allocation than before (EXP-047b).
+const SMALL_OBJECT_GROWTH_CLAMP: u32 = 8;
+
 /// Whether an object of this capacity carries a hash table.
 fn has_table(cap: u32) -> bool {
     cap > SMALL_OBJECT_THRESHOLD
@@ -804,8 +809,8 @@ impl IObject {
         );
         // Exact-size parsed objects can have capacities such as 5 or 7. Keep
         // growth table-free while all requested fields still fit a small object.
-        self.resize_internal(if desired_capacity <= SMALL_OBJECT_THRESHOLD {
-            grown.min(SMALL_OBJECT_THRESHOLD)
+        self.resize_internal(if desired_capacity <= SMALL_OBJECT_GROWTH_CLAMP {
+            grown.min(SMALL_OBJECT_GROWTH_CLAMP)
         } else {
             grown
         })
