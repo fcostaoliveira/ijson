@@ -246,9 +246,9 @@ where
 }
 
 /// [`write_str`] for an [`IString`]: a heap string interned as escape-free (see
-/// `unsafe_string::ESCAPE_FREE`) is written as one fragment without scanning its bytes; the same
-/// single `write_string_fragment` call the scan makes for a clean string. Every other string is
-/// scanned.
+/// `unsafe_string::ESCAPE_FREE`), or an inline string whose word tests clean, is written as one
+/// fragment without scanning its bytes; the same single `write_string_fragment` call the scan
+/// makes for a clean string. Every other string is scanned.
 #[inline]
 fn write_istr<W, F>(w: &mut W, f: &mut F, s: &IString) -> io::Result<()>
 where
@@ -257,7 +257,7 @@ where
 {
     let (s, escape_free) = s.as_str_escape_free();
     if escape_free {
-        // The bit is set only on allocated (non-empty) strings, so the fragment is never empty.
+        // Only non-empty strings are reported escape-free, so the fragment is never empty.
         f.begin_string(w)?;
         f.write_string_fragment(w, s)?;
         f.end_string(w)
@@ -388,7 +388,7 @@ const HIGHS: u64 = 0x8080_8080_8080_8080;
 /// `"` and `\\` are below 0x80, so XOR with them leaves each lane's high bit as
 /// it is in `x`.
 #[inline(always)]
-fn escape_mask(x: u64) -> u64 {
+pub(crate) fn escape_mask(x: u64) -> u64 {
     let control = x.wrapping_sub(ONES * 0x20);
     let quote = (x ^ (ONES * u64::from(b'"'))).wrapping_sub(ONES);
     let backslash = (x ^ (ONES * u64::from(b'\\'))).wrapping_sub(ONES);
