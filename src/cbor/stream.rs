@@ -21,6 +21,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use ciborium::tag::RequireAny;
 use hashbrown::HashMap;
@@ -112,7 +113,45 @@ struct Slot {
     len: u32,
 }
 
-type AddressTable = HashMap<usize, Slot>;
+type AddressTable = HashMap<usize, Slot, BuildHasherDefault<AddressHasher>>;
+
+/// Hashes a string allocation address for the [`AddressTable`].
+///
+/// The default hasher (aHash) is keyed and general purpose; an address is one machine word whose
+/// low three bits are zero, so one folded 64x64->128 multiply mixes it well enough for both the
+/// bucket index (low bits) and the control byte (top seven bits) of a hashbrown table. Lookups
+/// only compare addresses, so the hash never changes which strings are defined or referenced:
+/// the encoded bytes are those of the default hasher.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `usize` keys are hashed; keep a correct fallback for any other input.
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        let product = u128::from(self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = (product as u64) ^ ((product >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
 
 fn buckets_for_capacity(capacity: usize) -> usize {
     match capacity {
