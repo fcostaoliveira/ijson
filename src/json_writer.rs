@@ -15,7 +15,10 @@
 //!   and every clean run is written with one `write_string_fragment` call;
 //! - typed (homogeneous numeric) arrays are written from their slices without
 //!   building an owned [`IValue`] per element;
-//! - there is no `Serialize` / `Serializer` indirection per value.
+//! - there is no `Serialize` / `Serializer` indirection per value;
+//! - for a `Vec<u8>` destination ([`append_compact`], [`to_vec`],
+//!   [`to_string`]), a string token is written with one capacity test and its
+//!   body copied and checked in the same pass.
 
 use std::io;
 
@@ -63,9 +66,249 @@ where
 #[must_use]
 pub fn to_vec(value: &IValue) -> Vec<u8> {
     let mut out = Vec::with_capacity(INITIAL_CAPACITY);
-    // Writing into a `Vec` cannot fail.
-    write_value(&mut out, &mut CompactFormatter, value).expect("writing to a Vec cannot fail");
+    append_compact(&mut out, value);
     out
+}
+
+/// Appends `value` as compact JSON text to `out`.
+///
+/// Appends exactly the bytes `to_writer(&mut *out, value)` appends, and leaves
+/// `out` with exactly the capacity that call leaves it with, whatever the
+/// starting capacity.
+///
+/// This is the fast path for a `Vec<u8>` destination. Each string token
+/// (comma, quotes, body, colon) is written with one capacity test, and its
+/// body is copied and checked for bytes that need escaping in one pass, with
+/// no `memcpy` call. A token that would make the buffer grow, or whose body
+/// needs escaping, is written by the generic writer instead, so growth and
+/// escapes behave exactly as they do there. Numbers, `null`, booleans and
+/// typed arrays always go through [`CompactFormatter`].
+pub fn append_compact(out: &mut Vec<u8>, value: &IValue) {
+    match value.destructure_ref() {
+        DestructuredRef::String(s) => put_string(out, false, s.as_str(), false),
+        DestructuredRef::Object(o) => compact_object(out, o),
+        DestructuredRef::Array(a) => compact_array(out, a),
+        _ => compact_other(out, value),
+    }
+}
+
+fn compact_object(out: &mut Vec<u8>, o: &IObject) {
+    out.push(b'{');
+    let mut first = true;
+    for (k, v) in o {
+        put_string(out, !first, k.as_str(), true);
+        first = false;
+        // Leaf strings are written here rather than through a call.
+        match v.destructure_ref() {
+            DestructuredRef::String(s) => put_string(out, false, s.as_str(), false),
+            DestructuredRef::Object(o) => compact_object(out, o),
+            DestructuredRef::Array(a) => compact_array(out, a),
+            _ => compact_other(out, v),
+        }
+    }
+    out.push(b'}');
+}
+
+fn compact_array(out: &mut Vec<u8>, a: &IArray) {
+    let ArraySliceRef::Heterogeneous(items) = a.as_slice() else {
+        // Typed arrays hold numbers only: the generic writer formats them.
+        return compact_other_array(out, a);
+    };
+    out.push(b'[');
+    let mut first = true;
+    for v in items {
+        match v.destructure_ref() {
+            DestructuredRef::String(s) => put_string(out, !first, s.as_str(), false),
+            other => {
+                if !first {
+                    out.push(b',');
+                }
+                match other {
+                    DestructuredRef::Object(o) => compact_object(out, o),
+                    DestructuredRef::Array(a) => compact_array(out, a),
+                    _ => compact_other(out, v),
+                }
+            }
+        }
+        first = false;
+    }
+    out.push(b']');
+}
+
+/// `null`, booleans and numbers, through the formatter's own methods.
+#[inline(never)]
+fn compact_other(out: &mut Vec<u8>, value: &IValue) {
+    write_value(out, &mut CompactFormatter, value).expect("writing to a Vec cannot fail");
+}
+
+#[inline(never)]
+fn compact_other_array(out: &mut Vec<u8>, a: &IArray) {
+    write_array(out, &mut CompactFormatter, a).expect("writing to a Vec cannot fail");
+}
+
+/// Appends `[,]"s"[:]`: the comma when `comma`, the colon when `colon`.
+#[inline(always)]
+fn put_string(out: &mut Vec<u8>, comma: bool, s: &str, colon: bool) {
+    if !fused::try_put_string(out, comma, s, colon) {
+        put_string_generic(out, comma, s, colon);
+    }
+}
+
+/// [`put_string`] through the generic writer: what `to_writer` does for the
+/// same token, with the same growth.
+#[cold]
+#[inline(never)]
+fn put_string_generic(out: &mut Vec<u8>, comma: bool, s: &str, colon: bool) {
+    if comma {
+        out.push(b',');
+    }
+    write_str(out, &mut CompactFormatter, s).expect("writing to a Vec cannot fail");
+    if colon {
+        out.push(b':');
+    }
+}
+
+/// The only `unsafe` code of the fast path: raw writes into the spare
+/// capacity of a `Vec<u8>` and the copy-and-check loops.
+mod fused {
+    use super::escape_mask;
+
+    /// Writes `[,]"s"[:]` into the spare capacity of `out` and returns true
+    /// when the spare capacity holds the whole token and `s` needs no
+    /// escaping. Otherwise returns false and leaves `out` as it was (bytes
+    /// may have been written past its length, which is not observable).
+    #[inline(always)]
+    pub(super) fn try_put_string(out: &mut Vec<u8>, comma: bool, s: &str, colon: bool) -> bool {
+        let n = s.len();
+        let len = out.len();
+        // `n + 4` cannot overflow: `s` is an allocation of `n` bytes.
+        if out.capacity() - len < n + 4 {
+            return false;
+        }
+        let comma = usize::from(comma);
+        let colon = usize::from(colon);
+        // Safety: the spare capacity holds `n + 4` bytes, and at most
+        // `comma + 1 + n + 1 + colon <= n + 4` are written, all inside it.
+        // `copy_check` reads exactly `n` bytes of `s` and writes exactly `n`
+        // bytes at `body`, which does not overlap `s` (`out` is borrowed
+        // mutably, so `s` is not inside it). Every written byte is
+        // initialised before `set_len` covers it.
+        unsafe {
+            let start = out.as_mut_ptr().add(len);
+            start.write(b',');
+            let quote = start.add(comma);
+            quote.write(b'"');
+            let body = quote.add(1);
+            if !copy_check(s.as_ptr(), n, body) {
+                return false;
+            }
+            let close = body.add(n);
+            close.write(b'"');
+            close.add(1).write(b':');
+            out.set_len(len + comma + n + 2 + colon);
+        }
+        true
+    }
+
+    /// A word whose lanes need no escaping, used to fill unused lanes.
+    const CLEAN: u64 = 0x6161_6161_6161_6161;
+
+    /// Copies `n` bytes from `src` to `dst` and returns whether none of them
+    /// needs escaping. It reads and writes only `src[..n]` and `dst[..n]`
+    /// (shorter strings are covered by overlapping loads and stores, never by
+    /// reading past the end). When it returns false, some bytes may not have
+    /// been copied.
+    ///
+    /// # Safety
+    ///
+    /// `src` is readable and `dst` writable for `n` bytes, and they do not
+    /// overlap.
+    #[inline(always)]
+    unsafe fn copy_check(src: *const u8, n: usize, dst: *mut u8) -> bool {
+        if n >= 16 {
+            let mut i = 0;
+            while i + 16 <= n {
+                if !copy_check_16(src.add(i), dst.add(i)) {
+                    return false;
+                }
+                i += 16;
+            }
+            // The last 16 bytes, overlapping bytes already copied and checked.
+            i == n || copy_check_16(src.add(n - 16), dst.add(n - 16))
+        } else if n >= 8 {
+            let a = src.cast::<u64>().read_unaligned();
+            let b = src.add(n - 8).cast::<u64>().read_unaligned();
+            dst.cast::<u64>().write_unaligned(a);
+            dst.add(n - 8).cast::<u64>().write_unaligned(b);
+            (escape_mask(u64::from_le(a)) | escape_mask(u64::from_le(b))) == 0
+        } else if n >= 4 {
+            let a = src.cast::<u32>().read_unaligned();
+            let b = src.add(n - 4).cast::<u32>().read_unaligned();
+            dst.cast::<u32>().write_unaligned(a);
+            dst.add(n - 4).cast::<u32>().write_unaligned(b);
+            escape_mask(u64::from(u32::from_le(a)) | (u64::from(u32::from_le(b)) << 32)) == 0
+        } else if n > 0 {
+            // 1 to 3 bytes: the first, middle and last cover them all.
+            let (a, b, c) = (src.read(), src.add(n / 2).read(), src.add(n - 1).read());
+            dst.write(a);
+            dst.add(n / 2).write(b);
+            dst.add(n - 1).write(c);
+            let w = u64::from(a) | (u64::from(b) << 8) | (u64::from(c) << 16) | (CLEAN << 24);
+            escape_mask(w) == 0
+        } else {
+            true
+        }
+    }
+
+    /// Copies 16 bytes and returns whether none needs escaping.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn copy_check_16(src: *const u8, dst: *mut u8) -> bool {
+        use core::arch::aarch64::{
+            vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8, vst1q_u8,
+        };
+        let v = vld1q_u8(src);
+        vst1q_u8(dst, v);
+        let bad = vorrq_u8(
+            vcltq_u8(v, vdupq_n_u8(0x20)),
+            vorrq_u8(
+                vceqq_u8(v, vdupq_n_u8(b'"')),
+                vceqq_u8(v, vdupq_n_u8(b'\\')),
+            ),
+        );
+        vmaxvq_u8(bad) == 0
+    }
+
+    /// Copies 16 bytes and returns whether none needs escaping.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[inline(always)]
+    unsafe fn copy_check_16(src: *const u8, dst: *mut u8) -> bool {
+        use core::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8,
+            _mm_or_si128, _mm_set1_epi8, _mm_storeu_si128,
+        };
+        let v = _mm_loadu_si128(src.cast::<__m128i>());
+        _mm_storeu_si128(dst.cast::<__m128i>(), v);
+        // `v < 0x20` (unsigned) is `min(v, 0x1F) == v`.
+        let control = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1F)), v);
+        let quote = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'"' as i8));
+        let backslash = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\\' as i8));
+        _mm_movemask_epi8(_mm_or_si128(control, _mm_or_si128(quote, backslash))) == 0
+    }
+
+    /// Copies 16 bytes and returns whether none needs escaping.
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    #[inline(always)]
+    unsafe fn copy_check_16(src: *const u8, dst: *mut u8) -> bool {
+        let a = src.cast::<u64>().read_unaligned();
+        let b = src.add(8).cast::<u64>().read_unaligned();
+        dst.cast::<u64>().write_unaligned(a);
+        dst.add(8).cast::<u64>().write_unaligned(b);
+        (escape_mask(u64::from_le(a)) | escape_mask(u64::from_le(b))) == 0
+    }
 }
 
 /// Serialises `value` as compact JSON text into a new string.
@@ -434,6 +677,54 @@ mod tests {
                         Some((m.trailing_zeros() / 8) as usize)
                     };
                     assert_eq!(got, expected, "byte {b:#x} lane {lane} fill {fill:#x}");
+                }
+            }
+        }
+    }
+
+    /// `append_compact` against `to_writer`: bytes and final capacity, from
+    /// several starting capacities, for every length 0..=70 with each kind
+    /// of byte (clean, each escape, DEL, a 2-byte UTF-8 sequence) at every
+    /// position, as an object key, an object value and an array element.
+    #[test]
+    fn append_compact_matches_to_writer_bytes_and_capacity() {
+        for len in 0..=70usize {
+            for pos in 0..=len {
+                for kind in ["x", "\"", "\\", "\u{0}", "\u{1f}", "\n", "\u{7f}", "é"] {
+                    let mut text = "a".repeat(len);
+                    if pos < len {
+                        text.replace_range(pos..=pos, kind);
+                    }
+                    let mut obj = IObject::new();
+                    obj.insert(text.as_str(), IValue::from(text.as_str()))
+                        .unwrap();
+                    let arr: Vec<IValue> = vec![
+                        IValue::from(text.as_str()),
+                        IValue::NULL,
+                        IValue::from(text.as_str()),
+                    ];
+                    obj.insert("k", IValue::from(arr)).unwrap();
+                    obj.insert("n", IValue::from(1.5)).unwrap();
+                    let v: IValue = obj.into();
+                    for cap in [0usize, 1, 3, 7, 16, 21, 64, 128, 4096] {
+                        let mut want = Vec::with_capacity(cap);
+                        to_writer(&mut want, &v).unwrap();
+                        let mut got = Vec::with_capacity(cap);
+                        append_compact(&mut got, &v);
+                        assert_eq!(got, want, "len {len} pos {pos} kind {kind:?} cap {cap}");
+                        assert_eq!(
+                            got.capacity(),
+                            want.capacity(),
+                            "len {len} pos {pos} cap {cap}"
+                        );
+                    }
+                    // Appending after existing content.
+                    let mut want = b"prefix".to_vec();
+                    to_writer(&mut want, &v).unwrap();
+                    let mut got = b"prefix".to_vec();
+                    append_compact(&mut got, &v);
+                    assert_eq!(got, want);
+                    assert_eq!(got.capacity(), want.capacity());
                 }
             }
         }

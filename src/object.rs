@@ -1291,6 +1291,7 @@ impl<'a> IntoIterator for &'a IObject {
     type Item = (&'a IString, &'a IValue);
     type IntoIter = Iter<'a>;
 
+    #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }

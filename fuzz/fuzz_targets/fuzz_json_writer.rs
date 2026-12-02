@@ -1,6 +1,6 @@
 #![no_main]
 
-//! Differential target: `ijson::to_vec` (and `write_json` with a pretty
+//! Differential target: `ijson::to_vec` and `append_compact` (and `write_json` with a pretty
 //! formatter) must produce exactly the bytes serde_json produces for the same
 //! `IValue`, on structured random documents and on arbitrary bytes that parse.
 
@@ -14,6 +14,20 @@ use serde::Serialize;
 fn check(v: &IValue) {
     let expected = serde_json::to_vec(v).unwrap();
     assert_eq!(ijson::to_vec(v), expected, "compact output differs");
+
+    // The Vec fast path leaves the generic writer's bytes and capacity.
+    for cap in [0usize, 7, 128, expected.len(), expected.len() + 2] {
+        let mut generic = Vec::with_capacity(cap);
+        ijson::to_writer(&mut generic, v).unwrap();
+        let mut fused = Vec::with_capacity(cap);
+        ijson::append_compact(&mut fused, v);
+        assert_eq!(fused, generic, "append_compact bytes differ");
+        assert_eq!(
+            fused.capacity(),
+            generic.capacity(),
+            "append_compact capacity differs"
+        );
+    }
 
     let mut got = Vec::new();
     ijson::write_json(

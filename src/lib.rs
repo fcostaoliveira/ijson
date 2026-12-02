@@ -63,7 +63,7 @@ pub use cbor::{
     StreamStrings, StringDictionary,
 };
 pub use de::{from_value, FPHAConfig, IValueDeserSeed};
-pub use json_writer::{to_string, to_vec, to_writer, write_json};
+pub use json_writer::{append_compact, to_string, to_vec, to_writer, write_json};
 pub use ser::to_value;
 
 /// Trait to implement defrag allocator

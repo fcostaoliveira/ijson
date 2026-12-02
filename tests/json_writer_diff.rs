@@ -9,6 +9,41 @@ use rand::{Rng, SeedableRng};
 use serde::de::DeserializeSeed;
 use serde::Serialize;
 
+/// `append_compact` leaves the same bytes and the same capacity as the
+/// generic `to_writer`, from several starting capacities and after a prefix.
+fn check_append_compact(v: &IValue, want: &[u8]) {
+    for cap in [
+        0usize,
+        1,
+        5,
+        16,
+        128,
+        256,
+        want.len(),
+        want.len() + 3,
+        1 << 16,
+    ] {
+        for prefix in [&b""[..], &b"[\"x\","[..]] {
+            let mut generic = Vec::with_capacity(cap);
+            generic.extend_from_slice(prefix);
+            ijson::to_writer(&mut generic, v).unwrap();
+            let mut fused = Vec::with_capacity(cap);
+            fused.extend_from_slice(prefix);
+            ijson::append_compact(&mut fused, v);
+            assert!(
+                &fused[prefix.len()..] == want,
+                "append_compact bytes, cap {cap}"
+            );
+            assert_eq!(fused, generic);
+            assert_eq!(
+                fused.capacity(),
+                generic.capacity(),
+                "capacity, start {cap}"
+            );
+        }
+    }
+}
+
 fn check(v: &IValue) {
     let want = serde_json::to_vec(v).unwrap();
     let got = ijson::to_vec(v);
@@ -19,6 +54,7 @@ fn check(v: &IValue) {
         String::from_utf8_lossy(&want)
     );
     assert_eq!(ijson::to_string(v), serde_json::to_string(v).unwrap());
+    check_append_compact(v, &want);
 
     for indent in [&b"  "[..], &b"\t"[..]] {
         let mut got = Vec::new();
