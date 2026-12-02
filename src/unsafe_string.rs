@@ -339,6 +339,13 @@ impl IString {
         self.is_inline()
     }
 
+    /// Whether this is a heap string of 1-7 bytes: a string short enough to be inline that is
+    /// not, which only defrag (`intern_with_allocator`) produces.
+    #[inline]
+    pub(crate) fn is_heap_short(&self) -> bool {
+        !self.is_inline() && (1..=INLINE_STRING_MAX_LEN).contains(&self.header().len())
+    }
+
     fn is_inline(&self) -> bool {
         (self.0.ptr_usize() % ALIGNMENT) == TypeTag::InlineString as usize
     }

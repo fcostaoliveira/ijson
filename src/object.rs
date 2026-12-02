@@ -26,18 +26,27 @@ use super::value::{IValue, TypeTag};
 struct Header {
     /// Packed field:
     /// bits 0-31: length,
-    /// bits 32-63: capacity
+    /// bits 32-62: capacity,
+    /// bit 63: the object may hold a heap-resident key of 1-7 bytes (`HEAP_SHORT_KEY`).
     packed: u64,
 }
 
 impl Header {
     const LEN_MASK: u64 = (1u64 << 32) - 1;
     const LEN_SHIFT: u64 = 0;
-    const CAP_MASK: u64 = (1u64 << 32) - 1;
+    const CAP_MASK: u64 = (1u64 << 31) - 1;
     const CAP_SHIFT: u64 = 32;
+    /// Set once a key of 1-7 bytes that is not stored inline (a short key re-allocated by
+    /// defrag, or a clone of one) enters a table-mode object; never cleared while the
+    /// allocation lives. While it is clear, a short `&str` probe that the word scan does not
+    /// find is absent (`SplitHeader::find_item_str`).
+    const HEAP_SHORT_KEY: u64 = 1u64 << 63;
+    /// The largest capacity the packed field holds.
+    const MAX_CAP: u32 = Self::CAP_MASK as u32;
 
     const fn new(len: u32, cap: u32) -> Result<Self, IJsonError> {
-        // The packed len/cap fields are exactly 32 bits, so any u32 fits.
+        // `IObject::with_capacity` rejects larger capacities before allocating.
+        debug_assert!(cap <= Self::MAX_CAP);
         let packed = ((len as u64) & Self::LEN_MASK) << Self::LEN_SHIFT
             | ((cap as u64) & Self::CAP_MASK) << Self::CAP_SHIFT;
         Ok(Self { packed })
@@ -54,6 +63,14 @@ impl Header {
     fn set_len(&mut self, len: u32) {
         self.packed = (self.packed & !(Self::LEN_MASK << Self::LEN_SHIFT))
             | (((len as u64) & Self::LEN_MASK) << Self::LEN_SHIFT);
+    }
+
+    fn heap_short_key(&self) -> bool {
+        self.packed & Self::HEAP_SHORT_KEY != 0
+    }
+
+    fn set_heap_short_key(&mut self) {
+        self.packed |= Self::HEAP_SHORT_KEY;
     }
 }
 
@@ -137,6 +154,8 @@ impl ProbeKey for str {
 
 struct SplitHeader<'a> {
     cap: u32,
+    // `Header::HEAP_SHORT_KEY`.
+    heap_short_key: bool,
     items: &'a [KeyValuePair],
     table: &'a [u32],
 }
@@ -203,7 +222,8 @@ impl<'a> SplitHeader<'a> {
     // Without a word match the scan also settles the miss: a resident key with the probe's bytes
     // is either inline, with the probe's word, or a heap string (a short key re-allocated by
     // defrag). So only heap residents are left to check, by length first, which keeps a miss off
-    // the hashed probe too.
+    // the hashed probe too. The object's header records whether any heap resident can be that
+    // short (`Header::HEAP_SHORT_KEY`); while none can, the scan's miss is final.
     // Inlined into `index_into` / `index_into_mut` so that a hit pays no call; the heap pass of
     // a miss stays out of line (`find_heap_short_key`).
     #[inline(always)]
@@ -216,6 +236,9 @@ impl<'a> SplitHeader<'a> {
             if word != 0 {
                 if let Some(i) = self.items.iter().position(|kvp| kvp.key.raw_word() == word) {
                     return Some(i);
+                }
+                if !self.heap_short_key {
+                    return None;
                 }
                 return self.find_heap_short_key(key);
             }
@@ -291,6 +314,7 @@ impl<'a> SplitHeader<'a> {
 
 struct SplitHeaderMut<'a> {
     cap: u32,
+    heap_short_key: bool,
     items: &'a mut [KeyValuePair],
     table: &'a mut [u32],
 }
@@ -299,6 +323,7 @@ impl<'a> SplitHeaderMut<'a> {
     fn as_ref(&self) -> SplitHeader<'_> {
         SplitHeader {
             cap: self.cap,
+            heap_short_key: self.heap_short_key,
             items: self.items,
             table: self.table,
         }
@@ -404,6 +429,7 @@ trait HeaderRef<'a>: ThinRefExt<'a, Header> {
         unsafe {
             SplitHeader {
                 cap,
+                heap_short_key: self.heap_short_key(),
                 items: std::slice::from_raw_parts(self.items_ptr(), self.len() as usize),
                 // Small objects carry no table: present an empty slice.
                 table: if has_table(cap) {
@@ -428,6 +454,7 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     fn split_mut(mut self) -> SplitHeaderMut<'a> {
         // Safety: Header `len` and `cap` must be accurate
         let cap = self.cap();
+        let heap_short_key = self.heap_short_key();
         let len = self.len() as usize;
         let item_ptr = self.items_ptr_mut();
         unsafe {
@@ -440,6 +467,7 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
             };
             SplitHeaderMut {
                 cap,
+                heap_short_key,
                 items: std::slice::from_raw_parts_mut(item_ptr as *mut _, len),
                 table,
             }
@@ -460,6 +488,11 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     }
     unsafe fn push(&mut self, key: IString, value: IValue) -> u32 {
         let res = self.len();
+        // Only table objects use the flag (`find_item_str`); a small object that grows into one
+        // pushes every key again (`resize_internal`).
+        if has_table(self.cap()) && key.is_heap_short() {
+            self.set_heap_short_key();
+        }
         self.items_ptr_mut()
             .add(res as usize)
             .write(KeyValuePair { key, value });
@@ -812,12 +845,16 @@ impl IObject {
     /// can be added to the object without reallocating.
     ///
     /// # Errors
-    /// Returns an `AllocError` if memory allocation fails or the capacity exceeds the
-    /// 32-bit limit.
+    /// Returns an `AllocError` if memory allocation fails or the capacity exceeds
+    /// 2^31 - 1 entries.
     #[must_use]
     pub fn with_capacity(cap: usize) -> Result<Self, IJsonError> {
         // Validate the external size into the internal 32-bit domain once, here at the edge.
-        let cap = u32::try_from(cap).map_err(|_| AllocError)?;
+        // Bit 63 of the packed header is a flag, so capacities stop at 2^31 - 1.
+        let cap = u32::try_from(cap)
+            .ok()
+            .filter(|&cap| cap <= Header::MAX_CAP)
+            .ok_or(AllocError)?;
         if cap == 0 {
             Ok(Self::new())
         } else {
@@ -1491,18 +1528,24 @@ impl<A: DefragAllocator> Defrag<A> for IObject {
         if self.is_static() {
             return self;
         }
-        let header = unsafe { self.header_mut() };
-        let split_header = header.split_mut();
+        let mut header = unsafe { self.header_mut() };
+        let table = has_table(header.cap());
+        let mut heap_short_key = false;
+        let split_header = header.reborrow().split_mut();
         for i in 0..split_header.items.len() {
             unsafe {
                 let old_val = split_header.items.as_ptr().add(i).read();
                 let value = old_val.value.defrag(defrag_allocator);
                 let key = old_val.key.defrag(defrag_allocator);
+                heap_short_key |= table && key.is_heap_short();
                 std::ptr::write(
                     split_header.items.as_ptr().add(i) as *mut KeyValuePair,
                     KeyValuePair { key, value },
                 );
             }
+        }
+        if heap_short_key {
+            header.set_heap_short_key();
         }
         unsafe {
             let ptr = self.0.ptr().cast::<Header>();
@@ -1519,6 +1562,18 @@ impl<A: DefragAllocator> Defrag<A> for IObject {
 mod tests {
     use super::*;
     use crate::convert::TryCollect;
+
+    #[test]
+    fn capacity_stops_below_the_flag_bit() {
+        assert!(IObject::with_capacity(Header::MAX_CAP as usize + 1).is_err());
+        assert!(IObject::with_capacity(u32::MAX as usize).is_err());
+        let hd = Header::new(3, Header::MAX_CAP).unwrap();
+        assert_eq!((hd.len(), hd.cap(), hd.heap_short_key()), (3, Header::MAX_CAP, false));
+        let mut hd = hd;
+        hd.set_heap_short_key();
+        hd.set_len(7);
+        assert_eq!((hd.len(), hd.cap(), hd.heap_short_key()), (7, Header::MAX_CAP, true));
+    }
 
     #[test]
     fn unique_entries_preserve_colliding_keys() {

@@ -1420,6 +1420,39 @@ mod tests_defrag {
         }
     }
 
+    // A short key that defrag moved to the heap can reach an object that was never defragged
+    // (a clone of the key), and must still be found there. An object holding only inline short
+    // keys answers a short miss from the word scan alone.
+    #[test]
+    fn test_lookup_heap_short_key_in_another_object() {
+        let mut src = IObject::new();
+        for (i, k) in ["id", "qty", "a_longer_key_0"].iter().enumerate() {
+            src.insert(*k, IValue::from(i as i64));
+        }
+        let src: IValue = src.defrag(&mut DummyDefragAllocator).into();
+        let src = src.as_object().unwrap();
+        let heap_id = src.keys().find(|k| k.as_str() == "id").unwrap().clone();
+        assert_eq!(heap_id.is_heap_short(), cfg!(not(feature = "thread_safe")));
+        for n in [4usize, 12, 16, 24] {
+            let mut obj = IObject::new();
+            for i in 0..n - 1 {
+                obj.insert(format!("a_longer_key_{i}").as_str(), IValue::from(i as i64));
+            }
+            assert!(obj.get("id").is_none(), "{n}: id before insert");
+            obj.insert(heap_id.clone(), IValue::from(-1));
+            let cloned = obj.clone();
+            for o in [&obj, &cloned] {
+                assert_eq!(o.get("id").and_then(IValue::to_i64), Some(-1), "{n}: get id");
+                assert_eq!(o.get(&IString::intern("id")).and_then(IValue::to_i64), Some(-1));
+                assert!(o.get("qty").is_none(), "{n}: qty");
+                assert!(o.get("i").is_none(), "{n}: i");
+            }
+            assert_eq!(obj.get_mut("id").and_then(|v| v.to_i64()), Some(-1));
+            assert_eq!(obj.remove("id").and_then(|v| v.to_i64()), Some(-1), "{n}: remove id");
+            assert!(obj.get("id").is_none(), "{n}: id after remove");
+        }
+    }
+
     #[test]
     fn test_defrag_null() {
         test_defrag_generic(ijson!(null));
