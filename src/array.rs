@@ -664,24 +664,6 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     }
 }
 
-/// Stores `len` as the length of the array behind `hd` when dropped.
-///
-/// Lets a loop that fills a freshly allocated array keep the running length in a register
-/// and write the header once, while an unwind out of the loop still leaves the header
-/// describing exactly the elements written so far.
-struct SetLenOnDrop {
-    hd: *mut Header,
-    len: u32,
-}
-
-impl Drop for SetLenOnDrop {
-    fn drop(&mut self) {
-        // Safety: `hd` points to a live, non-static header for the guard's whole life, and
-        // `len` never exceeds the capacity that header was allocated with.
-        unsafe { (*self.hd).set_len(self.len) }
-    }
-}
-
 impl<'a, T: ThinRefExt<'a, Header>> HeaderRef<'a> for T {}
 impl<'a, T: ThinMutExt<'a, Header>> HeaderMut<'a> for T {}
 
@@ -1298,22 +1280,16 @@ impl IArray {
                     // above with capacity `len`, tag `Heterogeneous` and length 0.
                     let res_hd: *mut Header = res.0.ptr().cast();
                     let dst = res_hd.add(1).cast::<IValue>();
-                    // The header is written once, when the guard drops: after the last
-                    // element on the normal path, or with the number of elements written so
-                    // far if an element clone unwinds, so `res` still owns (and drops)
-                    // exactly the clones it holds, as it did when each one was pushed.
-                    let mut written = SetLenOnDrop {
-                        hd: res_hd,
-                        len: 0,
-                    };
-                    while written.len < len {
-                        let i = written.len as usize;
+                    for i in 0..len as usize {
                         // Safety: `i < len`, the length of `src` and the capacity of `res`,
                         // so the source element exists and the destination slot is
                         // allocated and uninitialised.
                         dst.add(i).write(src.get_unchecked(i).clone());
-                        written.len += 1;
                     }
+                    // The length is stored only after every element is written: if an
+                    // element clone unwinds, `res` is freed with length 0 and the clones
+                    // already written are leaked (not dropped).
+                    (*res_hd).set_len(len);
                 }
             } else {
                 unsafe {
