@@ -412,13 +412,22 @@ impl IString {
         }
     }
 
-    /// This string, and `true` if it is known to hold no byte that needs escaping in JSON text
-    /// (heap strings carry that bit from interning). `false` means "not known": inline and
-    /// empty strings, and heap strings that do contain such a byte.
+    /// This string, and `true` if it holds no byte that needs escaping in JSON text. Heap
+    /// strings carry that bit from interning; an inline string is tested in its own tagged word
+    /// (one SWAR step, no memory access). `false` for the empty string and for strings that do
+    /// contain such a byte.
     #[inline]
     pub(crate) fn as_str_escape_free(&self) -> (&str, bool) {
         if self.is_inline() {
-            (unsafe { self.extract_inline_str() }, false)
+            // The word in memory order: byte 0 is the tag and length, bytes 1..=len the text,
+            // the rest zero. Byte 0 is forced to 0xFF (never flagged), so the lowest flagged
+            // lane, which `escape_mask` reports exactly, is either a text byte that needs
+            // escaping or the first zero byte after the text.
+            let bytes: [u8; 8] = unsafe { *(&self.0 as *const IValue).cast::<[u8; 8]>() };
+            let m = crate::json_writer::escape_mask(u64::from_le_bytes(bytes) | 0xFF);
+            let len = self.len();
+            let clean = len != 0 && (m == 0 || (m.trailing_zeros() / 8) as usize > len);
+            (unsafe { self.extract_inline_str() }, clean)
         } else {
             let hd = self.header();
             (hd.str(), hd.escape_free())
@@ -690,10 +699,29 @@ mod tests {
             // A second reference to the same interned string sees the same bit.
             assert_eq!(IString::intern(text).as_str_escape_free(), (text, clean));
         }
-        // Inline and empty strings are never marked.
+        // Inline strings are tested in their word; the empty string is never marked.
         assert_eq!(
             IString::intern("short").as_str_escape_free(),
-            ("short", false)
+            ("short", true)
+        );
+        for len in 1..=7usize {
+            for pos in 0..len {
+                for b in 0u8..0x80 {
+                    let mut v = vec![b'a'; len];
+                    v[pos] = b;
+                    let text = std::str::from_utf8(&v).unwrap();
+                    let clean = !v.iter().any(|&c| c < 0x20 || c == b'"' || c == b'\\');
+                    assert_eq!(
+                        IString::intern(text).as_str_escape_free(),
+                        (text, clean),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            IString::intern("\u{e9}\u{e9}\u{e9}").as_str_escape_free().1,
+            true
         );
         assert_eq!(IString::intern("").as_str_escape_free(), ("", false));
     }
