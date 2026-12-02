@@ -31,7 +31,7 @@ use super::{EncodedValue, StringRefs, TAG_DEF, TAG_REF};
 use crate::{CborDecodeError, IString, IValue};
 
 mod dictionary;
-pub use dictionary::{AddressDictionary, ContentDictionary, StreamString, StringDictionary};
+pub use dictionary::{AddressDictionary, ContentDictionary, Probe, StreamString, StringDictionary};
 
 /// The encoder as the serializers see it, borrowed for one string at a time.
 pub(super) type EncoderCell<'a, D = AddressDictionary> = RefCell<&'a mut StreamEncoder<D>>;
@@ -346,39 +346,38 @@ impl<D: StringDictionary> StreamEncoder<D> {
             // The empty string and strings kept inside their handle, all below `MIN_DEFINED_LEN`.
             return Choice::Text;
         }
-        if let Some((id, defined_len)) = self.table.get(string) {
-            // Times a registered address belonged to a string of another length, which
-            // means its string was freed and the address reused. Each one poisons the
-            // encoder: that string and every later one is written inline. Zero proves
-            // nothing about lifetime safety: a string of the same length
-            // at a reused address goes unnoticed.
-            // only a length change shows a recycled address; an equal length is
-            // prevented by the caller keeping the allocation alive, never by this check.
-            if defined_len != len {
-                self.poisoned = true;
+        // Cumulative definition positions must remain representable in a u32 stream header;
+        // a string with one owner, or too long for the table, stays inline.
+        let define = self.stats.defs < u64::from(u32::MAX)
+            && self.table.can_define(string)
+            && u32::try_from(len).is_ok();
+        let id = self.next_id();
+        match self.table.get_or_insert(string, define, id, self.budget) {
+            Probe::Found(id, defined_len) => {
+                // Times a registered address belonged to a string of another length, which
+                // means its string was freed and the address reused. Each one poisons the
+                // encoder: that string and every later one is written inline. Zero proves
+                // nothing about lifetime safety: a string of the same length
+                // at a reused address goes unnoticed.
+                // only a length change shows a recycled address; an equal length is
+                // prevented by the caller keeping the allocation alive, never by this check.
+                if defined_len != len {
+                    self.poisoned = true;
+                    return Choice::Text;
+                }
+                self.stats.refs += 1;
+                // Text of 8 or more bytes takes at least 9; a reference takes its tag and at most 5.
+                self.stats.saved_bytes +=
+                    cbor_head_len(len as u64) + len as u64 - 1 - cbor_head_len(u64::from(id));
+                return Choice::Reference(id);
+            }
+            Probe::Absent => return Choice::Text,
+            // Occurrences left inline because the table had no room.
+            Probe::Refused => {
+                self.reset_pending = !self.table.is_empty();
                 return Choice::Text;
             }
-            self.stats.refs += 1;
-            // Text of 8 or more bytes takes at least 9; a reference takes its tag and at most 5.
-            self.stats.saved_bytes +=
-                cbor_head_len(len as u64) + len as u64 - 1 - cbor_head_len(u64::from(id));
-            return Choice::Reference(id);
-        }
-        // Cumulative definition positions must remain representable in a u32 stream header.
-        if self.stats.defs >= u64::from(u32::MAX) {
-            return Choice::Text;
-        }
-        if !self.table.can_define(string) {
-            return Choice::Text;
-        }
-        // Occurrences left inline because the table had no room or could not represent the string.
-        if u32::try_from(len).is_err() {
-            return Choice::Text;
-        }
-        let id = self.next_id();
-        if !self.table.insert(string, id, self.budget) {
-            self.reset_pending = !self.table.is_empty();
-            return Choice::Text;
+            Probe::Inserted => {}
         }
         self.stats.defs += 1;
         self.stats.def_bytes += len as u64;

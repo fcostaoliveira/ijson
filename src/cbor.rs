@@ -64,8 +64,9 @@ use crate::{DestructuredRef, IArray, INumber, IObject, IString, IValue};
 
 mod stream;
 pub use stream::{
-    AddressDictionary, ContentDictionary, DocUse, StreamDecoder, StreamDecoderStats, StreamEncoder,
-    StreamEncoderConfig, StreamEncoderStats, StreamString, StreamStrings, StringDictionary,
+    AddressDictionary, ContentDictionary, DocUse, Probe, StreamDecoder, StreamDecoderStats,
+    StreamEncoder, StreamEncoderConfig, StreamEncoderStats, StreamString, StreamStrings,
+    StringDictionary,
 };
 use stream::{DecoderCell, EncoderCell};
 

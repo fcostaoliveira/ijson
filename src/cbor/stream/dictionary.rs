@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 
+use hashbrown::hash_map::Entry;
 use hashbrown::HashMap;
 
 use super::{next_buckets, table_alloc_bytes, table_bytes, AddressTable, Slot};
@@ -77,6 +78,39 @@ pub trait StringDictionary {
     /// Inserts an absent string if its peak allocation fits `budget`.
     /// A refusal must leave the dictionary unchanged.
     fn insert(&mut self, string: &StreamString<'_>, id: u32, budget: usize) -> bool;
+
+    /// [`get`](Self::get), then, for an absent string when `define` holds, [`insert`](Self::insert)
+    /// with `id` and `budget`. A dictionary that can do both with one probe overrides this.
+    fn get_or_insert(
+        &mut self,
+        string: &StreamString<'_>,
+        define: bool,
+        id: u32,
+        budget: usize,
+    ) -> Probe {
+        if let Some((id, len)) = self.get(string) {
+            Probe::Found(id, len)
+        } else if !define {
+            Probe::Absent
+        } else if self.insert(string, id, budget) {
+            Probe::Inserted
+        } else {
+            Probe::Refused
+        }
+    }
+}
+
+/// What [`StringDictionary::get_or_insert`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// The string was registered, with this ID and length.
+    Found(u32, usize),
+    /// The string was absent and not to be defined.
+    Absent,
+    /// The string was absent and is now registered with the given ID.
+    Inserted,
+    /// The string was absent, and the insertion was refused; the dictionary is unchanged.
+    Refused,
 }
 
 impl<D: StringDictionary + ?Sized> StringDictionary for Box<D> {
@@ -94,6 +128,15 @@ impl<D: StringDictionary + ?Sized> StringDictionary for Box<D> {
     }
     fn insert(&mut self, string: &StreamString<'_>, id: u32, budget: usize) -> bool {
         (**self).insert(string, id, budget)
+    }
+    fn get_or_insert(
+        &mut self,
+        string: &StreamString<'_>,
+        define: bool,
+        id: u32,
+        budget: usize,
+    ) -> Probe {
+        (**self).get_or_insert(string, define, id, budget)
     }
 }
 
@@ -135,8 +178,15 @@ impl AddressDictionary {
     /// and allocation of a new table per value are saved. Its table goes back to the spare slot
     /// when it is dropped, unless it is larger than [`SPARE_MAX_BYTES`].
     pub(super) fn reusing_spare() -> Self {
-        let entries = SPARE.try_with(Cell::take).ok().flatten().unwrap_or_default();
-        Self { entries, recycle: true }
+        let entries = SPARE
+            .try_with(Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self {
+            entries,
+            recycle: true,
+        }
     }
 
     /// Heap bytes held by the ID table.
@@ -193,6 +243,37 @@ impl StringDictionary for AddressDictionary {
         }
         self.entries.insert(address.get(), Slot { id, len });
         true
+    }
+    /// One hash and one probe for both the lookup and the definition.
+    fn get_or_insert(
+        &mut self,
+        string: &StreamString<'_>,
+        define: bool,
+        id: u32,
+        budget: usize,
+    ) -> Probe {
+        let Some((address, _)) = string.identity() else {
+            return if define {
+                Probe::Refused
+            } else {
+                Probe::Absent
+            };
+        };
+        let len = u32::try_from(string.as_str().len());
+        // Decided before the entry borrows the table; `insert` decides the same.
+        let room = define && len.is_ok() && self.has_room(budget);
+        match self.entries.entry(address.get()) {
+            Entry::Occupied(slot) => Probe::Found(slot.get().id, slot.get().len as usize),
+            Entry::Vacant(_) if !define => Probe::Absent,
+            Entry::Vacant(slot) if room => {
+                slot.insert(Slot {
+                    id,
+                    len: len.unwrap_or_default(),
+                });
+                Probe::Inserted
+            }
+            Entry::Vacant(_) => Probe::Refused,
+        }
     }
 }
 

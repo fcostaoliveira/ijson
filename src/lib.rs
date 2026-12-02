@@ -57,7 +57,7 @@ mod de;
 mod ser;
 pub use cbor::{
     decode, decode_compressed, decode_with_depth_limit, encode, encode_compressed, encode_into,
-    AddressDictionary, CborDecodeError, ContentDictionary, DocUse, StreamDecoder,
+    AddressDictionary, CborDecodeError, ContentDictionary, DocUse, Probe, StreamDecoder,
     StreamDecoderStats, StreamEncoder, StreamEncoderConfig, StreamEncoderStats, StreamString,
     StreamStrings, StringDictionary,
 };
