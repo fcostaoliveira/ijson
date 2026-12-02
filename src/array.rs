@@ -664,6 +664,24 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     }
 }
 
+/// Stores `len` as the length of the array behind `hd` when dropped.
+///
+/// Lets a loop that fills a freshly allocated array keep the running length in a register
+/// and write the header once, while an unwind out of the loop still leaves the header
+/// describing exactly the elements written so far.
+struct SetLenOnDrop {
+    hd: *mut Header,
+    len: u32,
+}
+
+impl Drop for SetLenOnDrop {
+    fn drop(&mut self) {
+        // Safety: `hd` points to a live, non-static header for the guard's whole life, and
+        // `len` never exceeds the capacity that header was allocated with.
+        unsafe { (*self.hd).set_len(self.len) }
+    }
+}
+
 impl<'a, T: ThinRefExt<'a, Header>> HeaderRef<'a> for T {}
 impl<'a, T: ThinMutExt<'a, Header>> HeaderMut<'a> for T {}
 
@@ -1276,11 +1294,25 @@ impl IArray {
                 unsafe {
                     // Safety: we checked that the type is heterogeneous
                     let src = hd.as_slice_unchecked::<IValue>();
-                    // Safety: we cannot be static if len > 0
-                    let mut res_hd = res.header_mut();
-                    for v in src {
-                        // Safety: we reserved enough space at the start
-                        res_hd.push(v.clone());
+                    // Safety: we cannot be static if len > 0, and `res` was allocated just
+                    // above with capacity `len`, tag `Heterogeneous` and length 0.
+                    let res_hd: *mut Header = res.0.ptr().cast();
+                    let dst = res_hd.add(1).cast::<IValue>();
+                    // The header is written once, when the guard drops: after the last
+                    // element on the normal path, or with the number of elements written so
+                    // far if an element clone unwinds, so `res` still owns (and drops)
+                    // exactly the clones it holds, as it did when each one was pushed.
+                    let mut written = SetLenOnDrop {
+                        hd: res_hd,
+                        len: 0,
+                    };
+                    while written.len < len {
+                        let i = written.len as usize;
+                        // Safety: `i < len`, the length of `src` and the capacity of `res`,
+                        // so the source element exists and the destination slot is
+                        // allocated and uninitialised.
+                        dst.add(i).write(src.get_unchecked(i).clone());
+                        written.len += 1;
                     }
                 }
             } else {
@@ -2251,6 +2283,66 @@ mod tests {
             values,
             vec![IValue::from(1i32), IValue::from(2i32), IValue::from(3i32)]
         );
+    }
+
+    #[test]
+    fn test_clone_heterogeneous_one_pass() {
+        // Every element kind a heterogeneous array can hold, nested, in a source with spare
+        // capacity: the clone must hold equal items in order, at exact capacity, with its
+        // length written, and must leave the source as it was.
+        let inner =
+            IArray::try_from(vec![IValue::from("inner string value"), IValue::NULL]).unwrap();
+        let typed = IArray::try_from(vec![1.5f64, 2.5]).unwrap();
+        let mut obj = IObject::new();
+        obj.insert("k", IValue::from(vec![IValue::from(1), IValue::from("v")]))
+            .unwrap();
+        let items = vec![
+            IValue::NULL,
+            IValue::TRUE,
+            IValue::FALSE,
+            IValue::from(7),
+            IValue::from(u64::MAX),
+            IValue::from(1.25),
+            IValue::from(""),
+            IValue::from("short"),
+            IValue::from("a heap string longer than eight bytes"),
+            IValue::from(inner),
+            IValue::from(typed),
+            IValue::from(obj),
+            IValue::from(IArray::new()),
+        ];
+        let mut src = IArray::with_capacity(32).unwrap();
+        for v in &items {
+            src.push(v.clone()).unwrap();
+        }
+        assert_eq!(src.header().type_tag(), ArrayTag::Heterogeneous);
+        assert_eq!(src.capacity(), 32);
+
+        let cloned = src.clone();
+        assert_eq!(cloned.header().type_tag(), ArrayTag::Heterogeneous);
+        assert_eq!(cloned.len() as usize, items.len());
+        assert_eq!(cloned.capacity() as usize, items.len());
+        assert_eq!(cloned.as_slice_of::<IValue>().unwrap(), items.as_slice());
+        assert_eq!(cloned, src);
+        // Nested containers are deep copies, not shared pointers.
+        let (a, b) = (
+            &src.as_slice_of::<IValue>().unwrap()[9],
+            &cloned.as_slice_of::<IValue>().unwrap()[9],
+        );
+        assert_ne!(a.as_array().unwrap().header().ptr(), b.as_array().unwrap().header().ptr());
+
+        // A clone of a clone, and a clone whose source is dropped first, stay valid.
+        let again = cloned.clone();
+        drop(cloned);
+        drop(src);
+        assert_eq!(again.as_slice_of::<IValue>().unwrap(), items.as_slice());
+
+        // One element, and the empty array (static header, no allocation).
+        let one = IArray::try_from(vec![IValue::NULL]).unwrap();
+        assert_eq!(one.clone(), one);
+        assert_eq!(one.clone().capacity(), 1);
+        let empty = IArray::new();
+        assert!(empty.clone().is_static());
     }
 
     #[test]
