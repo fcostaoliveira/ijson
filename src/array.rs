@@ -811,6 +811,16 @@ impl IArray {
     /// Converts this array to a new type, promoting all existing elements.
     /// This is used for automatic type promotion when incompatible types are added.
     fn promote_to_type(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
+        self.promote_to_type_with_capacity(new_tag, 0)
+    }
+
+    /// As `promote_to_type`; when the items are moved to a new allocation, it
+    /// holds at least `min_cap` items.
+    fn promote_to_type_with_capacity(
+        &mut self,
+        new_tag: ArrayTag,
+        min_cap: usize,
+    ) -> Result<(), IJsonError> {
         if self.is_static() || self.header().type_tag() == new_tag {
             return Ok(());
         }
@@ -829,7 +839,8 @@ impl IArray {
             return Ok(());
         }
 
-        let mut new_array = Self::with_capacity_and_tag(current_len as usize, new_tag)?;
+        let mut new_array =
+            Self::with_capacity_and_tag((current_len as usize).max(min_cap), new_tag)?;
         unsafe {
             let src_hd = self.header();
             let src_tag = src_hd.type_tag();
@@ -1199,10 +1210,25 @@ impl IArray {
             if !(current_tag == ArrayTag::Heterogeneous
                 || self.can_push_directly(item, current_tag))
             {
-                self.promote_to_type(current_tag.promote_with(ArrayTag::from_ivalue(item)))?;
+                self.retag_for_one_more(current_tag.promote_with(ArrayTag::from_ivalue(item)))?;
             }
         }
         self.reserve(1)
+    }
+
+    /// Moves a non-empty array to `new_tag` in one allocation sized for one more
+    /// item: the capacity `reserve(1)` would grow a copy of capacity == len to,
+    /// so the caller's `reserve(1)` finds room. Out of line and cold, so that the
+    /// push of an item that fits keeps its code.
+    #[cold]
+    #[inline(never)]
+    fn retag_for_one_more(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
+        let len = self.len();
+        let grown = cmp::max(
+            len.checked_mul(2).ok_or(AllocError)?,
+            len.checked_add(1).ok_or(AllocError)?.max(4),
+        );
+        self.promote_to_type_with_capacity(new_tag, grown as usize)
     }
 
     /// Check if an item can be pushed directly to a typed array without promotion
@@ -1519,7 +1545,12 @@ pub use crate::convert::{TryCollect, TryExtend, TryFromIterator};
 impl<U: Into<IValue> + private::Sealed> TryExtend<U> for IArray {
     fn try_extend(&mut self, iter: impl IntoIterator<Item = U>) -> Result<(), IJsonError> {
         let iter = iter.into_iter();
-        self.reserve(iter.size_hint().0)?;
+        let additional = iter.size_hint().0;
+        // One item into a non-empty array: `push` reserves it, after any retag. Reserving
+        // here first would grow an allocation that a retag then replaces.
+        if additional != 1 || self.is_empty() {
+            self.reserve(additional)?;
+        }
         for v in iter {
             self.push(v)?;
         }
