@@ -334,6 +334,11 @@ impl IString {
         self.0.ptr_usize()
     }
 
+    #[inline]
+    pub(crate) fn is_inline_word(&self) -> bool {
+        self.is_inline()
+    }
+
     fn is_inline(&self) -> bool {
         (self.0.ptr_usize() % ALIGNMENT) == TypeTag::InlineString as usize
     }

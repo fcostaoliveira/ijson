@@ -112,7 +112,15 @@ impl ProbeKey for IString {
     }
     #[inline]
     fn matches(&self, resident: &IString) -> bool {
-        resident == self
+        if resident.raw_word() == self.raw_word() {
+            return true;
+        }
+        // Two inline strings with different words hold different bytes. Anything else (a heap
+        // string on either side, e.g. a short key re-allocated by defrag) compares bytes.
+        if resident.is_inline_word() && self.is_inline_word() {
+            return false;
+        }
+        resident.as_str() == self.as_str()
     }
 }
 
