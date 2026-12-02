@@ -339,6 +339,13 @@ impl IString {
         self.is_inline()
     }
 
+    /// Whether this is a heap string of 1-7 bytes. No constructor makes one: `intern` stores
+    /// such strings inline and defrag leaves inline strings as they are.
+    #[inline]
+    pub(crate) fn is_heap_short(&self) -> bool {
+        !self.is_inline() && (1..=INLINE_STRING_MAX_LEN).contains(&self.header().len())
+    }
+
     fn is_inline(&self) -> bool {
         (self.0.ptr_usize() % ALIGNMENT) == TypeTag::InlineString as usize
     }
@@ -613,6 +620,11 @@ impl Debug for IString {
 
 impl<A: DefragAllocator> Defrag<A> for IString {
     fn defrag(mut self, defrag_allocator: &mut A) -> Self {
+        // The empty string is static and an inline string lives in the handle: neither has an
+        // allocation to move. Re-interning an inline string would put it on the heap.
+        if self.is_empty() || self.is_inline() {
+            return self;
+        }
         let new = Self::intern_with_allocator(self.as_str(), |layout| unsafe {
             defrag_allocator.alloc(layout)
         });

@@ -1420,6 +1420,41 @@ mod tests_defrag {
         }
     }
 
+    // Defrag leaves inline strings (keys and values) inline: they have no allocation to move.
+    // `find_item_str` relies on it to settle a short-key miss by the word scan.
+    #[test]
+    fn test_defrag_keeps_short_strings_inline() {
+        let mut obj = IObject::new();
+        for (i, k) in ["id", "qty", "abcdefg", "a_longer_key_0"]
+            .iter()
+            .enumerate()
+        {
+            obj.insert(*k, IString::intern(k));
+            let _ = i;
+        }
+        for i in 0..12 {
+            obj.insert(format!("a_longer_key_{i}").as_str(), IValue::from(i as i64));
+        }
+        let v: IValue = obj.into();
+        let d = v.clone().defrag(&mut DummyDefragAllocator);
+        assert_eq!(v, d);
+        let o = d.as_object().unwrap();
+        for (k, val) in o.iter() {
+            assert!(!k.is_heap_short(), "key {k:?}");
+            if let Some(s) = val.as_string() {
+                assert!(!s.is_heap_short(), "value {s:?}");
+            }
+        }
+        for k in ["id", "qty", "abcdefg"] {
+            assert_eq!(
+                o.get(k).and_then(|v| v.as_string()).map(|s| s.as_str()),
+                Some(k)
+            );
+        }
+        assert!(o.get("idx").is_none());
+        assert!(o.get("qt").is_none());
+    }
+
     #[test]
     fn test_defrag_null() {
         test_defrag_generic(ijson!(null));
