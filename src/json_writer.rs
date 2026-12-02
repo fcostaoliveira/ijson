@@ -688,7 +688,15 @@ mod tests {
     /// position, as an object key, an object value and an array element.
     #[test]
     fn append_compact_matches_to_writer_bytes_and_capacity() {
-        for len in 0..=70usize {
+        // Under Miri: every length up to 35 (all paths, both overlap cases of
+        // the 16-byte block) and fewer capacities, to keep the run short.
+        let max_len = if cfg!(miri) { 35 } else { 70 };
+        let caps: &[usize] = if cfg!(miri) {
+            &[0, 7, 4096]
+        } else {
+            &[0, 1, 3, 7, 16, 21, 64, 128, 4096]
+        };
+        for len in 0..=max_len {
             for pos in 0..=len {
                 for kind in ["x", "\"", "\\", "\u{0}", "\u{1f}", "\n", "\u{7f}", "é"] {
                     let mut text = "a".repeat(len);
@@ -706,7 +714,7 @@ mod tests {
                     obj.insert("k", IValue::from(arr)).unwrap();
                     obj.insert("n", IValue::from(1.5)).unwrap();
                     let v: IValue = obj.into();
-                    for cap in [0usize, 1, 3, 7, 16, 21, 64, 128, 4096] {
+                    for &cap in caps {
                         let mut want = Vec::with_capacity(cap);
                         to_writer(&mut want, &v).unwrap();
                         let mut got = Vec::with_capacity(cap);
