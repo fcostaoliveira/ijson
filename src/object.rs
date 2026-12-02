@@ -204,7 +204,9 @@ impl<'a> SplitHeader<'a> {
     // is either inline, with the probe's word, or a heap string (a short key re-allocated by
     // defrag). So only heap residents are left to check, by length first, which keeps a miss off
     // the hashed probe too.
-    #[inline]
+    // Inlined into `index_into` / `index_into_mut` so that a hit pays no call; the heap pass of
+    // a miss stays out of line (`find_heap_short_key`).
+    #[inline(always)]
     fn find_item_str(&self, key: &str) -> Option<usize> {
         if !has_table(self.cap) {
             return self.find_occupied(key).map(|i| i as usize);
@@ -215,15 +217,21 @@ impl<'a> SplitHeader<'a> {
                 if let Some(i) = self.items.iter().position(|kvp| kvp.key.raw_word() == word) {
                     return Some(i);
                 }
-                return self
-                    .items
-                    .iter()
-                    .position(|kvp| !kvp.key.is_inline_word() && kvp.key.as_str() == key);
+                return self.find_heap_short_key(key);
             }
         }
         // Safety: the bucket returned by `find_occupied` is valid and occupied.
         self.find_occupied(key)
             .map(|bucket| unsafe { *self.table.get_unchecked(bucket as usize) as usize })
+    }
+
+    // Item index of a heap resident holding the bytes of a short (inline-able) probe: a short key
+    // re-allocated by defrag. Only a miss of the word scan gets here.
+    #[inline(never)]
+    fn find_heap_short_key(&self, key: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|kvp| !kvp.key.is_inline_word() && kvp.key.as_str() == key)
     }
 
     // Lookup-only probe: the bucket (table mode) or item index (no-table mode) holding `key`.
