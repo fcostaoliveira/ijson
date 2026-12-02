@@ -10,7 +10,10 @@ use std::mem::{self, transmute};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::ptr::{addr_of_mut, copy_nonoverlapping, NonNull};
-use std::sync::{atomic::AtomicU32, Mutex, MutexGuard, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32},
+    Mutex, MutexGuard, OnceLock,
+};
 
 use crate::{
     thin::{ThinMut, ThinMutExt, ThinRef, ThinRefExt},
@@ -232,6 +235,12 @@ static EMPTY_HEADER: Header = Header {
     rc: AtomicU32::new(0),
 };
 
+/// Set, and never cleared, before the first string of at most `INLINE_STRING_MAX_LEN` bytes is
+/// allocated on the heap (defrag re-allocates inline strings there). While it is clear, every
+/// non-empty string that short is inline, so an inline probe that matches no resident key's
+/// word is absent from the object (`SplitHeader::find_item_str`).
+static SHORT_STRING_ON_HEAP: AtomicBool = AtomicBool::new(false);
+
 impl IString {
     fn layout(len: usize) -> Result<Layout, LayoutError> {
         Ok(Layout::new::<Header>()
@@ -268,6 +277,11 @@ impl IString {
     fn intern_with_allocator<A: FnOnce(Layout) -> *mut u8>(s: &str, allocator: A) -> Self {
         if s.is_empty() {
             return Self::new();
+        }
+        if can_inline_string(s) {
+            // Every heap string is allocated through this function. Record the short one
+            // before it exists, so no lookup can meet it while still trusting the word scan.
+            SHORT_STRING_ON_HEAP.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
         let mut cache = get_cache_guard();
@@ -337,6 +351,20 @@ impl IString {
     #[inline]
     pub(crate) fn is_inline_word(&self) -> bool {
         self.is_inline()
+    }
+
+    /// Whether every non-empty string of at most `INLINE_STRING_MAX_LEN` bytes is inline so
+    /// far in this process (no short string has been allocated on the heap).
+    #[inline]
+    pub(crate) fn short_strings_are_inline() -> bool {
+        !SHORT_STRING_ON_HEAP.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tests only: forget that a short string was on the heap. The caller must hold no such
+    /// string.
+    #[cfg(test)]
+    pub(crate) fn forget_short_strings_on_heap() {
+        SHORT_STRING_ON_HEAP.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this string is not stored inline: a heap string or the static empty string.

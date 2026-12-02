@@ -193,6 +193,16 @@ impl IString {
         0
     }
 
+    /// This build has no inline strings, so the word scan is never entered and never trusted.
+    #[inline]
+    pub(crate) fn short_strings_are_inline() -> bool {
+        false
+    }
+
+    /// Tests only; nothing to forget in this build.
+    #[cfg(test)]
+    pub(crate) fn forget_short_strings_on_heap() {}
+
     /// This build has no inline strings: every string is a heap string or the empty string.
     #[inline]
     pub(crate) fn is_heap_or_empty(&self) -> bool {

@@ -1478,15 +1478,30 @@ mod tests_defrag {
                 }
                 assert_eq!(obj.len() as usize, n);
                 let mut v: IValue = obj.into();
+                // No value alive in this single-threaded test process holds a short heap
+                // string here, so the miss shortcut may be armed again.
+                IString::forget_short_strings_on_heap();
                 check(&mut v, "before defrag");
+                #[cfg(not(feature = "thread_safe"))]
+                assert!(
+                    IString::short_strings_are_inline(),
+                    "inserting and probing must not put a short string on the heap"
+                );
                 let mut d = v.clone().defrag(&mut DummyDefragAllocator);
+                #[cfg(not(feature = "thread_safe"))]
+                assert!(
+                    !IString::short_strings_are_inline(),
+                    "defrag re-allocates short keys on the heap and must disarm the shortcut"
+                );
                 assert_eq!(v, d);
                 check(&mut d, "after defrag");
+                check(&mut v, "original, after its clone was defragged");
                 // Shrink below the bound and grow again: lookups stay consistent.
                 let o = d.as_object_mut().unwrap();
                 let k0 = pool[start % pool.len()];
                 assert!(o.remove(k0).is_some());
                 check(&mut d, "after remove");
+                drop(d);
             }
         }
     }

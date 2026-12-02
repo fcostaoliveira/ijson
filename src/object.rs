@@ -199,7 +199,7 @@ impl<'a> SplitHeader<'a> {
     // scanned and the scan settles the lookup, hit or miss: no SipHash, no division and no
     // table load. The probe's word is built only here, so lookups in no-table or larger
     // objects pay nothing for it.
-    #[inline]
+    #[inline(always)]
     fn find_item_str(&self, key: &str) -> Option<usize> {
         if !has_table(self.cap) {
             return self.find_occupied(key).map(|i| i as usize);
@@ -212,6 +212,11 @@ impl<'a> SplitHeader<'a> {
                 if let Some(i) = self.items.iter().position(|kvp| kvp.key.raw_word() == word) {
                     return Some(i);
                 }
+                // No inline resident equals the probe. While no short string has ever been
+                // allocated on the heap, no other resident can either: a proven miss.
+                if IString::short_strings_are_inline() {
+                    return None;
+                }
                 return self.find_item_short_on_heap(key);
             }
         }
@@ -220,11 +225,12 @@ impl<'a> SplitHeader<'a> {
             .map(|bucket| unsafe { *self.table.get_unchecked(bucket as usize) as usize })
     }
 
-    // Second pass of the word scan, after no resident word matched an inline probe. No inline
-    // resident equals the probe (it would have had the probe's word), so only a resident that
-    // is not inline can: a short key that defrag re-allocated on the heap. Those are compared
-    // by length first, which every ordinary heap key (8 bytes or more) fails without a byte
-    // compare. Returning `None` here is a proven miss: the hashed probe is not needed.
+    // Second pass of the word scan, once a short string has been on the heap in this process
+    // and no resident word matched an inline probe. No inline resident equals the probe (it
+    // would have had the probe's word), so only a resident that is not inline can: a short key
+    // that defrag re-allocated on the heap. Those are compared by length first, which every
+    // ordinary heap key (8 bytes or more) fails without a byte compare. Returning `None` here
+    // is a proven miss: the hashed probe is not needed.
     #[inline(never)]
     fn find_item_short_on_heap(&self, key: &str) -> Option<usize> {
         self.items
