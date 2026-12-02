@@ -1,6 +1,5 @@
 use std::convert::TryFrom;
 use std::fmt::{self, Formatter};
-use std::marker::PhantomData;
 
 use serde::de::{
     DeserializeSeed, EnumAccess, Error as SError, Expected, IntoDeserializer, MapAccess, SeqAccess,
@@ -49,6 +48,31 @@ impl IValueDeserSeed {
         deserializer.deserialize_any(ValueVisitor {
             fpha_config: self.fpha_config,
             buffers: Some(&mut buffers),
+            json_text: false,
+        })
+    }
+
+    /// [`Self::deserialize_compact_objects`] for JSON text read by serde_json (`JSON.SET`).
+    ///
+    /// Same result, and in addition every new heap string that serde_json hands over borrowed
+    /// from the input is marked escape-free without being scanned, so the JSON writer later
+    /// copies it as one fragment. serde_json borrows a string only when its source has no escape
+    /// sequence (a `\\` makes it decode into a scratch buffer) and it rejects raw control
+    /// characters in strings, and the closing `"` ends the string: so a borrowed string has no
+    /// byte the writer would escape. Strings that had escape sequences are interned unmarked.
+    /// `serde_json::de::Read` is sealed: `R` is one of serde_json's own readers.
+    pub fn deserialize_json_compact_objects<'de, R>(
+        self,
+        deserializer: &mut serde_json::Deserializer<R>,
+    ) -> Result<IValue, serde_json::Error>
+    where
+        R: serde_json::de::Read<'de>,
+    {
+        let mut buffers = Vec::new();
+        deserializer.deserialize_any(ValueVisitor {
+            fpha_config: self.fpha_config,
+            buffers: Some(&mut buffers),
+            json_text: true,
         })
     }
 }
@@ -99,7 +123,7 @@ impl<'de> Deserialize<'de> for IString {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_str(StringVisitor)
+        deserializer.deserialize_str(StringVisitor { json_text: false })
     }
 }
 
@@ -111,6 +135,7 @@ impl<'de> Deserialize<'de> for IArray {
         deserializer.deserialize_seq(ArrayVisitor {
             fpha_config: None,
             buffers: None,
+            json_text: false,
         })
     }
 }
@@ -123,6 +148,7 @@ impl<'de> Deserialize<'de> for IObject {
         deserializer.deserialize_map(ObjectVisitor {
             fpha_config: None,
             buffers: None,
+            json_text: false,
         })
     }
 }
@@ -133,6 +159,10 @@ struct ValueVisitor<'a> {
     // Maps are popped when needed and returned after use; indices do not identify
     // JSON objects or nesting levels. None selects ordinary deserialization.
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
+    // The deserializer is serde_json reading JSON text, so a borrowed string has no byte that
+    // needs escaping (see `IValueDeserSeed::deserialize_json_compact_objects`). Only then does
+    // `visit_borrowed_str` mark strings escape-free.
+    json_text: bool,
 }
 
 impl ValueVisitor<'_> {
@@ -140,7 +170,32 @@ impl ValueVisitor<'_> {
         ValueVisitor {
             fpha_config,
             buffers: None,
+            json_text: false,
         }
+    }
+}
+
+/// Interns a string the deserializer handed over borrowed from its input; marked escape-free
+/// without a scan only for serde_json reading JSON text (`json_text`).
+#[inline]
+fn intern_borrowed(value: &str, json_text: bool) -> IString {
+    if json_text {
+        IString::intern_escape_free(value)
+    } else {
+        IString::intern(value)
+    }
+}
+
+/// Interns a string the deserializer decoded into its own buffer. For serde_json reading JSON
+/// text that means the source had an escape sequence (`\\n`, `\\"`, but also `\\/` or
+/// `\\u00e9`, which decode to bytes that need no escaping): such a string, when it is new to the
+/// cache, is scanned once while it is still hot in serde_json's scratch buffer.
+#[inline]
+fn intern_decoded(value: &str, json_text: bool) -> IString {
+    if json_text {
+        IString::intern_scanned(value)
+    } else {
+        IString::intern(value)
     }
 }
 
@@ -184,8 +239,13 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     }
 
     #[inline]
+    fn visit_borrowed_str<E: SError>(self, value: &'de str) -> Result<IValue, E> {
+        Ok(intern_borrowed(value, self.json_text).into())
+    }
+
+    #[inline]
     fn visit_str<E: SError>(self, value: &str) -> Result<IValue, E> {
-        Ok(value.into())
+        Ok(intern_decoded(value, self.json_text).into())
     }
 
     #[inline]
@@ -219,6 +279,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         ArrayVisitor {
             fpha_config: self.fpha_config,
             buffers: self.buffers,
+            json_text: self.json_text,
         }
         .visit_seq(visitor)
         .map(Into::into)
@@ -231,6 +292,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         ObjectVisitor {
             fpha_config: self.fpha_config,
             buffers: self.buffers,
+            json_text: self.json_text,
         }
         .visit_map(visitor)
         .map(Into::into)
@@ -262,7 +324,22 @@ impl<'de> Visitor<'de> for NumberVisitor {
     }
 }
 
-struct StringVisitor;
+struct StringVisitor {
+    json_text: bool,
+}
+
+// Object keys: `json_text` as in `ValueVisitor`.
+impl<'de> DeserializeSeed<'de> for StringVisitor {
+    type Value = IString;
+
+    #[inline]
+    fn deserialize<D>(self, deserializer: D) -> Result<IString, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
 
 impl<'de> Visitor<'de> for StringVisitor {
     type Value = IString;
@@ -272,8 +349,13 @@ impl<'de> Visitor<'de> for StringVisitor {
     }
 
     #[inline]
+    fn visit_borrowed_str<E: SError>(self, value: &'de str) -> Result<IString, E> {
+        Ok(intern_borrowed(value, self.json_text))
+    }
+
+    #[inline]
     fn visit_str<E: SError>(self, value: &str) -> Result<IString, E> {
-        Ok(value.into())
+        Ok(intern_decoded(value, self.json_text))
     }
 
     #[inline]
@@ -304,6 +386,7 @@ impl<'de> Visitor<'de> for StringVisitor {
 struct ArrayVisitor<'a> {
     fpha_config: Option<FPHAConfig>,
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
+    json_text: bool,
 }
 
 impl<'de> Visitor<'de> for ArrayVisitor<'_> {
@@ -323,6 +406,7 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
         while let Some(v) = visitor.next_element_seed(ValueVisitor {
             fpha_config: self.fpha_config,
             buffers: self.buffers.as_deref_mut(),
+            json_text: self.json_text,
         })? {
             match self.fpha_config {
                 Some(FPHAConfig { fpha_type }) => arr.push_with_fp_type(v, fpha_type),
@@ -337,6 +421,7 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
 struct ObjectVisitor<'a> {
     fpha_config: Option<FPHAConfig>,
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
+    json_text: bool,
 }
 
 impl<'de> Visitor<'de> for ObjectVisitor<'_> {
@@ -357,10 +442,13 @@ impl<'de> Visitor<'de> for ObjectVisitor<'_> {
             let mut indexed_entries: Option<ObjectBuffer> = None;
             // Nested values reuse the same pool, but each active object owns its entries.
             while let Some((key, value)) = map_access.next_entry_seed(
-                PhantomData::<IString>,
+                StringVisitor {
+                    json_text: self.json_text,
+                },
                 ValueVisitor {
                     fpha_config: self.fpha_config,
                     buffers: Some(&mut *buffer_pool),
+                    json_text: self.json_text,
                 },
             )? {
                 let entries_map = match &mut indexed_entries {
@@ -413,10 +501,13 @@ impl<'de> Visitor<'de> for ObjectVisitor<'_> {
         let mut object = IObject::with_capacity(map_access.size_hint().unwrap_or(0))
             .map_err(|_| SError::custom("Failed to allocate object"))?;
         while let Some((key, value)) = map_access.next_entry_seed(
-            PhantomData::<IString>,
+            StringVisitor {
+                json_text: self.json_text,
+            },
             ValueVisitor {
                 fpha_config: self.fpha_config,
                 buffers: None,
+                json_text: self.json_text,
             },
         )? {
             object

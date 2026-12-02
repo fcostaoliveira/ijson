@@ -1,9 +1,11 @@
 //! Differential test: `ijson::to_vec` / `write_json` against serde_json on the
 //! same `IValue`, over seeded random documents (control characters, every
 //! escape, unicode, random floats and integers, typed arrays of every width,
-//! nesting) and with a pretty formatter. Any byte difference fails.
+//! nesting) and with a pretty formatter. Any byte difference fails. Every path that creates
+//! strings (JSON text parse, generic deserializers, CBOR decode, `IString::concat`) builds the
+//! document in turn, so a wrong escape-free bit from any of them fails here (EXP-043d).
 
-use ijson::{FPHAConfig, FloatType, IValue, IValueDeserSeed};
+use ijson::{DestructuredRef, FPHAConfig, FloatType, IString, IValue, IValueDeserSeed};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::de::DeserializeSeed;
@@ -159,17 +161,50 @@ fn random_value(rng: &mut StdRng, depth: u32) -> serde_json::Value {
     }
 }
 
+/// Builds the document from `text` along every path that creates strings, one path at a time:
+/// each value is dropped before the next path runs, so the strings are new to the intern cache
+/// and their escape-free bit comes from the path under test (EXP-043d).
 fn parse_all_ways(text: &str) -> usize {
     let mut checked = 0;
-    let mut de = serde_json::Deserializer::from_str(text);
-    let v = IValueDeserSeed::new(None)
-        .deserialize_compact_objects(&mut de)
-        .unwrap();
-    check(&v);
-    checked += 1;
-    let v: IValue = serde_json::from_str(text).unwrap();
-    check(&v);
-    checked += 1;
+    // JSON.SET: serde_json over JSON text, strings marked by the parser.
+    {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let v = IValueDeserSeed::new(None)
+            .deserialize_json_compact_objects(&mut de)
+            .unwrap();
+        check(&v);
+        check_concat_paths(&v);
+        checked += 1;
+    }
+    {
+        let mut de = serde_json::Deserializer::from_slice(text.as_bytes());
+        let v = IValueDeserSeed::new(None)
+            .deserialize_json_compact_objects(&mut de)
+            .unwrap();
+        check(&v);
+        checked += 1;
+    }
+    // Generic entry points: unmarked strings.
+    {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let v = IValueDeserSeed::new(None)
+            .deserialize_compact_objects(&mut de)
+            .unwrap();
+        check(&v);
+        checked += 1;
+    }
+    let cbor = {
+        let v: IValue = serde_json::from_str(text).unwrap();
+        check(&v);
+        checked += 1;
+        ijson::encode(&v)
+    };
+    // RDB load / RESTORE: the CBOR decoder scans strings new to the cache.
+    {
+        let v = ijson::decode(&cbor).unwrap();
+        check(&v);
+        checked += 1;
+    }
     for t in [
         FloatType::F16,
         FloatType::BF16,
@@ -182,8 +217,55 @@ fn parse_all_ways(text: &str) -> usize {
             check(&v);
             checked += 1;
         }
+        let mut de = serde_json::Deserializer::from_str(text);
+        if let Ok(v) = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(t)))
+            .deserialize_json_compact_objects(&mut de)
+        {
+            check(&v);
+            checked += 1;
+        }
     }
     checked
+}
+
+/// JSON.STRAPPEND: every string of `v` split at each char boundary near the start, middle and
+/// end, rebuilt with `IString::concat` from a head parsed as JSON text (marked or not by the
+/// parser) or interned (unmarked), and written alone.
+fn check_concat_paths(v: &IValue) {
+    let mut strings = Vec::new();
+    collect_strings(v, &mut strings);
+    for s in strings.iter().take(8) {
+        let s = s.as_str();
+        let cuts: Vec<usize> = (0..=s.len())
+            .filter(|&i| s.is_char_boundary(i))
+            .filter(|&i| i < 3 || i + 3 > s.len() || i.abs_diff(s.len() / 2) < 2)
+            .collect();
+        for cut in cuts {
+            let (head, tail) = s.split_at(cut);
+            let head_src = serde_json::to_string(head).unwrap();
+            let mut de = serde_json::Deserializer::from_str(&head_src);
+            let parsed = IValueDeserSeed::new(None)
+                .deserialize_json_compact_objects(&mut de)
+                .unwrap();
+            let joined = IValue::from(parsed.as_string().unwrap().concat(tail));
+            check(&joined);
+            drop((parsed, joined));
+            let joined = IValue::from(IString::intern(head).concat(tail));
+            check(&joined);
+        }
+    }
+}
+
+fn collect_strings(v: &IValue, out: &mut Vec<String>) {
+    match v.destructure_ref() {
+        DestructuredRef::String(s) => out.push(s.to_string()),
+        DestructuredRef::Array(a) => a.iter().for_each(|e| collect_strings(e.as_ref(), out)),
+        DestructuredRef::Object(o) => o.iter().for_each(|(k, e)| {
+            out.push(k.to_string());
+            collect_strings(e, out)
+        }),
+        _ => {}
+    }
 }
 
 #[test]
@@ -210,6 +292,9 @@ fn every_byte_escape_matches_serde_json() {
                 let s = String::from_utf8(s).unwrap();
                 let v = IValue::from(s.as_str());
                 assert_eq!(ijson::to_vec(&v), serde_json::to_vec(&v).unwrap());
+                drop(v);
+                // The same string as JSON text, parsed (marked when borrowed) and decoded.
+                parse_all_ways(&serde_json::to_string(&s).unwrap());
             }
         }
     }

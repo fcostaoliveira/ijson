@@ -26,11 +26,29 @@ struct Header {
     len: u32,
 }
 
-/// Set in `Header::len` when no byte of the string needs escaping in JSON text (`"`, `\` or a
-/// byte below 0x20). Computed once, when the string is allocated (interned); a function of the
-/// bytes only, so equal strings carry equal bits. The JSON writer then copies the string without
-/// scanning it. Clear means "may need escaping": the writer scans as before.
+/// Set in `Header::len` when no byte of the string is known to need escaping in JSON text (`"`,
+/// `\` or a byte below 0x20). Set only from evidence about these exact bytes, never guessed, so
+/// equal strings never disagree in a way that matters: a set bit is always true of the bytes.
+/// Clear means "not known": the JSON writer scans the string as before.
+///
+/// Where the bit comes from (EXP-043d), chosen so that no construction path scans a string only
+/// to set it:
+/// - [`IString::intern`] (any caller, any bytes): clear, no scan.
+/// - the JSON parser, for a string serde_json handed over borrowed from the input text (no
+///   escape sequence in the source, raw control characters already rejected): set, no scan
+///   ([`crate::IValueDeserSeed::deserialize_json_compact_objects`]).
+/// - [`IString::concat`]: set if the old string's bit is set and the appended part is clean;
+///   only the appended part is scanned.
+/// - the CBOR decoder (RDB load, RESTORE): scanned once, only when the string is new to the cache.
+/// - defrag: copied from the old allocation.
 const ESCAPE_FREE: u32 = 1 << 31;
+
+/// How [`IString::alloc`] sets `ESCAPE_FREE` on a new heap string.
+const BIT_UNKNOWN: u8 = 0;
+/// The caller knows the bytes need no escaping.
+const BIT_CLEAN: u8 = 1;
+/// Scan the bytes (only when the string is new to the cache).
+const BIT_SCAN: u8 = 2;
 
 trait HeaderRef<'a>: ThinRefExt<'a, Header> {
     fn len(&self) -> usize {
@@ -269,9 +287,16 @@ impl IString {
             .pad_to_align())
     }
 
-    fn alloc<A: FnOnce(Layout) -> *mut u8>(s: &str, allocator: A) -> *mut Header {
+    fn alloc<const BIT: u8, A: FnOnce(Layout) -> *mut u8>(s: &str, allocator: A) -> *mut Header {
         assert!(s.len() < ESCAPE_FREE as usize);
-        let escape_free = crate::json_writer::find_escape(s.as_bytes(), 0).is_none();
+        let escape_free = match BIT {
+            BIT_CLEAN => {
+                debug_assert!(crate::json_writer::find_escape(s.as_bytes(), 0).is_none());
+                true
+            }
+            BIT_SCAN => crate::json_writer::find_escape(s.as_bytes(), 0).is_none(),
+            _ => false,
+        };
         unsafe {
             let ptr = allocator(
                 Self::layout(s.len()).expect("layout is expected to return a valid value"),
@@ -295,7 +320,10 @@ impl IString {
         }
     }
 
-    fn intern_with_allocator<A: FnOnce(Layout) -> *mut u8>(s: &str, allocator: A) -> Self {
+    fn intern_with_allocator<const BIT: u8, A: FnOnce(Layout) -> *mut u8>(
+        s: &str,
+        allocator: A,
+    ) -> Self {
         if s.is_empty() {
             return Self::new();
         }
@@ -305,10 +333,52 @@ impl IString {
         let k = cache.get_or_insert(
             s,
             Box::new(|s| WeakIString {
-                ptr: unsafe { NonNull::new_unchecked(Self::alloc(s, allocator)) },
+                ptr: unsafe { NonNull::new_unchecked(Self::alloc::<BIT, A>(s, allocator)) },
             }),
         );
         k.upgrade()
+    }
+
+    #[inline]
+    fn intern_bit<const BIT: u8>(s: &str) -> Self {
+        if s.is_empty() {
+            Self::new()
+        } else if can_inline_string(s) {
+            unsafe { Self::new_inline_string(s) }
+        } else {
+            Self::intern_with_allocator::<BIT, _>(s, |layout| unsafe { alloc(layout) })
+        }
+    }
+
+    /// [`IString::intern`] for bytes the caller knows need no escaping in JSON text (no `"`, no
+    /// `\\`, no byte below 0x20): a new heap string is marked escape-free without a scan. A string
+    /// already in the cache is returned as it is.
+    #[inline]
+    pub(crate) fn intern_escape_free(s: &str) -> Self {
+        Self::intern_bit::<BIT_CLEAN>(s)
+    }
+
+    /// [`IString::intern`] that scans the bytes of a string new to the cache and marks it
+    /// escape-free if they are clean. For decoders that have not examined the bytes (CBOR).
+    #[inline]
+    pub(crate) fn intern_scanned(s: &str) -> Self {
+        Self::intern_bit::<BIT_SCAN>(s)
+    }
+
+    /// Interns this string followed by `tail` (`JSON.STRAPPEND`). The result is marked escape-free
+    /// when this string is known to be and `tail` is clean, so only `tail` is scanned; otherwise
+    /// it is interned as [`IString::intern`] would.
+    #[must_use]
+    pub fn concat(&self, tail: &str) -> Self {
+        let (head, head_clean) = self.as_str_escape_free();
+        let joined = [head, tail].concat();
+        if (head_clean || head.is_empty())
+            && crate::json_writer::find_escape(tail.as_bytes(), 0).is_none()
+        {
+            Self::intern_escape_free(&joined)
+        } else {
+            Self::intern(&joined)
+        }
     }
 
     /// Create an inline string by storing bytes in upper bits
@@ -356,15 +426,12 @@ impl IString {
     }
 
     /// Converts a `&str` to an `IString` by interning it in the global string cache.
+    ///
+    /// A new heap string is not marked escape-free (the bytes are not scanned): the JSON writer
+    /// scans it when it is written.
     #[must_use]
     pub fn intern(s: &str) -> Self {
-        if s.is_empty() {
-            return Self::new();
-        } else if can_inline_string(s) {
-            unsafe { Self::new_inline_string(s) }
-        } else {
-            Self::intern_with_allocator(s, |layout| unsafe { alloc(layout) })
-        }
+        Self::intern_bit::<BIT_UNKNOWN>(s)
     }
 
     fn is_inline(&self) -> bool {
@@ -662,9 +729,17 @@ impl Debug for IString {
 
 impl<A: DefragAllocator> Defrag<A> for IString {
     fn defrag(mut self, defrag_allocator: &mut A) -> Self {
-        let new = Self::intern_with_allocator(self.as_str(), |layout| unsafe {
-            defrag_allocator.alloc(layout)
-        });
+        // The bit is a function of the bytes: carry it over instead of rescanning.
+        let (text, escape_free) = self.as_str_escape_free();
+        let new = if escape_free {
+            Self::intern_with_allocator::<BIT_CLEAN, _>(text, |layout| unsafe {
+                defrag_allocator.alloc(layout)
+            })
+        } else {
+            Self::intern_with_allocator::<BIT_UNKNOWN, _>(text, |layout| unsafe {
+                defrag_allocator.alloc(layout)
+            })
+        };
         self.drop_impl_with_deallocator(|ptr, layout| unsafe {
             defrag_allocator.free(ptr, layout)
         });
@@ -692,12 +767,25 @@ mod tests {
             ("\u{0}starts with nul", false),
         ];
         for &(text, clean) in cases {
-            let s = IString::intern(text);
+            let s = IString::intern_scanned(text);
             assert_eq!(s.len(), text.len(), "{text:?}");
             assert_eq!(s.as_str(), text);
             assert_eq!(s.as_str_escape_free(), (text, clean), "{text:?}");
-            // A second reference to the same interned string sees the same bit.
+            // A second reference to the same interned string sees the same bit, whichever
+            // constructor asks for it.
             assert_eq!(IString::intern(text).as_str_escape_free(), (text, clean));
+            drop(s);
+            // `intern` never marks a new heap string: the bit stays "not known".
+            let s = IString::intern(text);
+            assert_eq!(s.as_str_escape_free(), (text, false), "{text:?}");
+            // A later constructor that knows more gets the existing string as it is.
+            assert_eq!(IString::intern_scanned(text).as_str_escape_free().1, false);
+            drop(s);
+            if clean {
+                let s = IString::intern_escape_free(text);
+                assert_eq!(s.as_str_escape_free(), (text, true), "{text:?}");
+                assert_eq!(s.len(), text.len());
+            }
         }
         // Inline strings are tested in their word; the empty string is never marked.
         assert_eq!(
@@ -730,7 +818,7 @@ mod tests {
     fn escape_free_bit_does_not_change_the_layout_or_footprint() {
         assert_eq!(mem::size_of::<Header>(), 8);
         let text = "a clean heap string of some length";
-        let s = IString::intern(text);
+        let s = IString::intern_escape_free(text);
         assert!(s.as_str_escape_free().1);
         assert_eq!(
             s.mem_allocated(),

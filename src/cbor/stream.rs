@@ -473,7 +473,7 @@ impl StreamDecoder {
         if text.len() < MIN_DEFINED_LEN {
             return Err(CborDecodeError::InvalidValue);
         }
-        let string = IString::from(text);
+        let string = IString::intern_scanned(text);
         self.stats.defs += 1;
         self.stats.def_bytes += string.len() as u64;
         self.entries.push(string.clone());
