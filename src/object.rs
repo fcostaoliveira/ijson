@@ -87,6 +87,82 @@ fn hash_bucket(s: &IString, hash_cap: usize) -> usize {
     hash_fn(s) % hash_cap
 }
 
+// Table slots.
+//
+// A slot is a `u32`. `EMPTY_SLOT` marks a free bucket. In a *packed* table (every object whose
+// capacity is at most `PACKED_CAP_MAX`) an occupied slot holds the item index in its low 24 bits
+// and the resident's probe distance (how many buckets past its home bucket it sits) in its high
+// 8 bits. A distance of `DIST_SATURATED` means "255 or more": the exact value is then recomputed
+// from the key, so arbitrarily long clusters stay correct. Keeping the distance in the slot lets
+// a probe apply the Robin Hood exit test without hashing the residents it passes.
+//
+// Larger objects keep plain 32-bit item indexes and the hashing probe (`find_bucket_wide`). A
+// table never changes mode: the capacity is fixed for the lifetime of an allocation.
+const EMPTY_SLOT: u32 = u32::MAX;
+const DIST_SHIFT: u32 = 24;
+const DIST_ONE: u32 = 1 << DIST_SHIFT;
+const INDEX_MASK: u32 = DIST_ONE - 1;
+const DIST_SATURATED: u32 = 0xFF;
+/// `DIST_SATURATED` in slot position: slots at or above it carry a saturated distance.
+const SATURATED_SLOT: u32 = DIST_SATURATED << DIST_SHIFT;
+/// Largest capacity of a packed table. Item indexes stay below `INDEX_MASK`, so no occupied slot
+/// can equal `EMPTY_SLOT`. Unit tests lower it so that small objects exercise the wide mode too.
+#[cfg(not(test))]
+const PACKED_CAP_MAX: u32 = INDEX_MASK;
+#[cfg(test)]
+const PACKED_CAP_MAX: u32 = 4096;
+
+/// Whether the table of an object of this capacity stores probe distances.
+#[inline]
+fn is_packed(cap: u32) -> bool {
+    cap <= PACKED_CAP_MAX
+}
+
+/// Mask that extracts the item index from an occupied slot of a table of this capacity.
+#[inline]
+fn index_mask(cap: u32) -> u32 {
+    if is_packed(cap) {
+        INDEX_MASK
+    } else {
+        u32::MAX
+    }
+}
+
+#[inline]
+fn next_bucket(bucket: usize, hash_cap: usize) -> usize {
+    let next = bucket + 1;
+    if next == hash_cap {
+        0
+    } else {
+        next
+    }
+}
+
+/// Buckets from `home` forward to `bucket` around the ring.
+#[inline]
+fn probe_distance(bucket: usize, home: usize, hash_cap: usize) -> usize {
+    if bucket >= home {
+        bucket - home
+    } else {
+        bucket + hash_cap - home
+    }
+}
+
+/// Where an absent key would be inserted: the bucket, and the probe distance the key would have
+/// there (saturated; unused by wide tables and by objects without a table).
+#[derive(Clone, Copy, Debug)]
+struct Vacancy {
+    bucket: u32,
+    dist: u32,
+}
+
+impl Vacancy {
+    const NONE: Self = Self {
+        bucket: u32::MAX,
+        dist: 0,
+    };
+}
+
 struct SplitHeader<'a> {
     cap: u32,
     items: &'a [KeyValuePair],
@@ -95,15 +171,25 @@ struct SplitHeader<'a> {
 
 impl<'a> SplitHeader<'a> {
     // Returns the *item index* (Ok) in no-table mode, or the *table bucket* (Ok) in table mode.
-    fn find_bucket(&self, key: &IString) -> Result<u32, u32> {
+    fn find_bucket(&self, key: &IString) -> Result<u32, Vacancy> {
         self.find_bucket_impl::<true>(key)
     }
 
+    // Item index stored in an occupied bucket.
+    // Safety: the object has a table, and the bucket is in range and occupied.
+    #[inline]
+    unsafe fn index_at(&self, bucket: u32) -> usize {
+        (*self.table.get_unchecked(bucket as usize) & index_mask(self.cap)) as usize
+    }
+
     // Unique entries still need collision handling, but no equality checks.
-    fn find_bucket_impl<const CHECK_DUPLICATES: bool>(&self, key: &IString) -> Result<u32, u32> {
+    fn find_bucket_impl<const CHECK_DUPLICATES: bool>(
+        &self,
+        key: &IString,
+    ) -> Result<u32, Vacancy> {
         if !has_table(self.cap) {
             if !CHECK_DUPLICATES {
-                return Err(u32::MAX);
+                return Err(Vacancy::NONE);
             }
             // Small object: linear scan the items array.
             // No table bucket to report; insertion just appends.
@@ -112,10 +198,94 @@ impl<'a> SplitHeader<'a> {
                 .iter()
                 .position(|kvp| &kvp.key == key)
                 .map(|i| i as u32)
-                .ok_or(u32::MAX);
+                .ok_or(Vacancy::NONE);
+        }
+        if !is_packed(self.cap) {
+            return self.find_bucket_wide::<CHECK_DUPLICATES>(key);
         }
         let hash_cap = hash_capacity(self.cap);
+        let mut bucket = hash_bucket(key, hash_cap);
+        // `limit` is the probe step in slot position (`step << DIST_SHIFT`).
+        let mut limit = 0u32;
+        unsafe {
+            // Steps 0..=254: every decision is a compare on the slot.
+            while limit < SATURATED_SLOT {
+                let slot = *self.table.get_unchecked(bucket);
+
+                // An empty bucket (`u32::MAX` wraps to 0), or a resident closer to its home than
+                // we are to ours (`slot < limit`): the key is not present, or it would have
+                // evicted this resident.
+                if slot.wrapping_add(1) <= limit {
+                    return Err(Vacancy {
+                        bucket: bucket as u32,
+                        dist: limit >> DIST_SHIFT,
+                    });
+                }
+
+                // Equal keys share a home bucket, hence a distance: only a resident at exactly
+                // our step can be the key. A saturated resident (255 or more) is further from
+                // home than any step of this loop and is passed over.
+                if CHECK_DUPLICATES && slot - limit < DIST_ONE {
+                    let k = &self.items.get_unchecked((slot & INDEX_MASK) as usize).key;
+                    if k == key {
+                        return Ok(bucket as u32);
+                    }
+                }
+
+                limit += DIST_ONE;
+                bucket = next_bucket(bucket, hash_cap);
+            }
+        }
+        self.find_bucket_saturated::<CHECK_DUPLICATES>(key, bucket)
+    }
+
+    // Continues a packed probe from step 255 on: residents whose stored distance is saturated
+    // are hashed for their exact distance, as every resident was before distances were stored.
+    #[cold]
+    #[inline(never)]
+    fn find_bucket_saturated<const CHECK_DUPLICATES: bool>(
+        &self,
+        key: &IString,
+        mut bucket: usize,
+    ) -> Result<u32, Vacancy> {
+        let hash_cap = hash_capacity(self.cap);
+        let vacancy = |bucket: usize| Vacancy {
+            bucket: bucket as u32,
+            dist: DIST_SATURATED,
+        };
+        unsafe {
+            for step in DIST_SATURATED as usize..hash_cap {
+                let slot = *self.table.get_unchecked(bucket);
+                // Empty, or an exact distance (at most 254) below our step.
+                if slot < SATURATED_SLOT || slot == EMPTY_SLOT {
+                    return Err(vacancy(bucket));
+                }
+                let k = &self.items.get_unchecked((slot & INDEX_MASK) as usize).key;
+                if CHECK_DUPLICATES && k == key {
+                    return Ok(bucket as u32);
+                }
+                if probe_distance(bucket, hash_bucket(k, hash_cap), hash_cap) < step {
+                    return Err(vacancy(bucket));
+                }
+                bucket = next_bucket(bucket, hash_cap);
+            }
+        }
+        Err(Vacancy::NONE)
+    }
+
+    // The probe of a table without stored distances (capacity above `PACKED_CAP_MAX`).
+    #[cold]
+    #[inline(never)]
+    fn find_bucket_wide<const CHECK_DUPLICATES: bool>(
+        &self,
+        key: &IString,
+    ) -> Result<u32, Vacancy> {
+        let hash_cap = hash_capacity(self.cap);
         let initial_bucket = hash_bucket(key, hash_cap);
+        let vacancy = |bucket: usize| Vacancy {
+            bucket: bucket as u32,
+            dist: 0,
+        };
         unsafe {
             // Linear search from expected bucket
             for i in 0..hash_cap {
@@ -123,8 +293,8 @@ impl<'a> SplitHeader<'a> {
                 let index = *self.table.get_unchecked(bucket);
 
                 // If we hit an empty bucket, we know the key is not present
-                if index == u32::MAX {
-                    return Err(bucket as u32);
+                if index == EMPTY_SLOT {
+                    return Err(vacancy(bucket));
                 }
 
                 // If the bucket contains our key, we found the bucket
@@ -137,11 +307,11 @@ impl<'a> SplitHeader<'a> {
                 // ours, then we know our key is not present or we would have evicted this one.
                 let key_dist = (bucket + hash_cap - hash_bucket(k, hash_cap)) % hash_cap;
                 if key_dist < i {
-                    return Err(bucket as u32);
+                    return Err(vacancy(bucket));
                 }
             }
         }
-        Err(u32::MAX)
+        Err(Vacancy::NONE)
     }
     // Safety: index must be in bounds
     unsafe fn find_bucket_from_index(&self, index: usize) -> u32 {
@@ -154,9 +324,10 @@ impl<'a> SplitHeader<'a> {
         let mut bucket = hash_bucket(key, hash_cap);
 
         // We don't bother with any early exit conditions, because
-        // we know the item is present.
-        while *self.table.get_unchecked(bucket) != index as u32 {
-            bucket = (bucket + 1) % hash_cap;
+        // we know the item is present. An empty slot masks to no valid index.
+        let mask = index_mask(self.cap);
+        while *self.table.get_unchecked(bucket) & mask != index as u32 {
+            bucket = next_bucket(bucket, hash_cap);
         }
 
         bucket as u32
@@ -182,48 +353,75 @@ impl<'a> SplitHeaderMut<'a> {
     // Shifts elements up to fill the empty space if they are not at their ideal location.
     unsafe fn unshift(&mut self, initial_bucket: u32) {
         let hash_cap = hash_capacity(self.cap);
-        let initial_bucket = initial_bucket as usize;
-        let mut prev_bucket = initial_bucket;
-        for i in 1..hash_cap {
-            let bucket = (initial_bucket + i) % hash_cap;
-            let index = *self.table.get_unchecked(bucket);
+        let packed = is_packed(self.cap);
+        let mut prev_bucket = initial_bucket as usize;
+        for _ in 1..hash_cap {
+            let bucket = next_bucket(prev_bucket, hash_cap);
+            let slot = *self.table.get_unchecked(bucket);
 
             // If we hit an empty bucket, we're done
-            if index == u32::MAX {
+            if slot == EMPTY_SLOT {
                 return;
             }
 
-            // If the probe length is zero, we're done
-            let k = &self.items.get_unchecked(index as usize).key;
-            if hash_bucket(k, hash_cap) == bucket {
+            let moved = if !packed {
+                // If the probe length is zero, we're done
+                let k = &self.items.get_unchecked(slot as usize).key;
+                if hash_bucket(k, hash_cap) == bucket {
+                    return;
+                }
+                slot
+            } else if slot < DIST_ONE {
+                // If the probe length is zero, we're done
                 return;
-            }
+            } else if slot < SATURATED_SLOT {
+                slot - DIST_ONE
+            } else {
+                // Saturated (255 or more): take the exact distance from the key. The resident
+                // moves one bucket closer to its home and may stay saturated.
+                let index = slot & INDEX_MASK;
+                let k = &self.items.get_unchecked(index as usize).key;
+                let dist = probe_distance(bucket, hash_bucket(k, hash_cap), hash_cap) - 1;
+                (cmp::min(dist, DIST_SATURATED as usize) as u32) << DIST_SHIFT | index
+            };
 
             // Shift this element back one
-            self.table.swap(prev_bucket, bucket);
+            *self.table.get_unchecked_mut(prev_bucket) = moved;
+            *self.table.get_unchecked_mut(bucket) = EMPTY_SLOT;
             prev_bucket = bucket;
         }
     }
-    // Safety: item with this index must have just been pushed, and the bucket
-    // index must be correct.
+    // Safety: item with this index must have just been pushed, and the vacancy
+    // must be the one `find_bucket` reported for its key.
     //
     // Inserts an index into the table, shifting existing elements down until
     // there's an empty slot.
-    unsafe fn shift(&mut self, initial_bucket: u32, mut index: u32) {
+    unsafe fn shift(&mut self, vacancy: Vacancy, index: u32) {
         // No-table mode keeps no hash table to insert into.
         if !has_table(self.cap) {
             return;
         }
         let hash_cap = hash_capacity(self.cap);
-        let initial_bucket = initial_bucket as usize;
-        for i in 0..hash_cap {
-            // If we hit an empty bucket, we're done
-            if index == u32::MAX {
+        let packed = is_packed(self.cap);
+        let mut bucket = vacancy.bucket as usize;
+        let mut slot = if packed {
+            vacancy.dist << DIST_SHIFT | index
+        } else {
+            index
+        };
+        for _ in 0..hash_cap {
+            mem::swap(self.table.get_unchecked_mut(bucket), &mut slot);
+
+            // If we displaced an empty bucket, we're done
+            if slot == EMPTY_SLOT {
                 return;
             }
 
-            let bucket = (initial_bucket + i) % hash_cap;
-            mem::swap(self.table.get_unchecked_mut(bucket), &mut index);
+            // The displaced resident moves one bucket further from its home.
+            if packed && slot < SATURATED_SLOT {
+                slot += DIST_ONE;
+            }
+            bucket = next_bucket(bucket, hash_cap);
         }
     }
     // Safety: Bucket index must be in range and occupied. In no-table mode, `bucket`
@@ -241,7 +439,9 @@ impl<'a> SplitHeaderMut<'a> {
         }
 
         // Remove the entry from the table
-        let index = mem::replace(self.table.get_unchecked_mut(bucket as usize), u32::MAX) as usize;
+        let mask = index_mask(self.cap);
+        let index = (mem::replace(self.table.get_unchecked_mut(bucket as usize), EMPTY_SLOT)
+            & mask) as usize;
 
         // Unshift any displaced buckets, so the table is valid again
         self.unshift(bucket);
@@ -254,8 +454,9 @@ impl<'a> SplitHeaderMut<'a> {
             let bucket_to_update = self.as_ref().find_bucket_from_index(last_index);
 
             // Update it to point to the location where that item will be
-            // after we swap it.
-            *self.table.get_unchecked_mut(bucket_to_update as usize) = index as u32;
+            // after we swap it. Its bucket, and so its distance, stay as they are.
+            let slot = self.table.get_unchecked_mut(bucket_to_update as usize);
+            *slot = (*slot & !mask) | index as u32;
 
             // Swap the element to be removed to the back
             self.items.swap(index, last_index);
@@ -343,17 +544,17 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
 
     // SAFETY: there must be capacity for one more entry, and key must be absent.
     unsafe fn push_unique(&mut self, key: IString, value: IValue) {
-        let bucket = self
+        let vacancy = self
             .split()
             .find_bucket_impl::<false>(&key)
             .expect_err("unique insertion only finds vacant buckets");
         let index = self.push(key, value);
-        self.reborrow().split_mut().shift(bucket, index);
+        self.reborrow().split_mut().shift(vacancy, index);
     }
     fn clear(&mut self) {
         // Clear the table
         for item in self.reborrow().split_mut().table {
-            *item = u32::MAX;
+            *item = EMPTY_SLOT;
         }
         // Drop the items
         while self.len() > 0 {
@@ -370,9 +571,9 @@ impl<'a> HeaderMut<'a> for ThinMut<'a, Header> {
     // Safety: Must ensure there's capacity for an extra element
     unsafe fn entry(self, key: IString) -> Entry<'a> {
         match self.split().find_bucket(&key) {
-            Err(bucket) => Entry::Vacant(VacantEntry {
+            Err(vacancy) => Entry::Vacant(VacantEntry {
                 header: self,
-                bucket,
+                vacancy,
                 key,
             }),
             Ok(bucket) => Entry::Occupied(OccupiedEntry {
@@ -384,9 +585,9 @@ impl<'a> HeaderMut<'a> for ThinMut<'a, Header> {
     // Safety: Must ensure there's capacity for an extra element
     unsafe fn entry_or_clone(self, key: &IString) -> Entry<'a> {
         match self.split().find_bucket(key) {
-            Err(bucket) => Entry::Vacant(VacantEntry {
+            Err(vacancy) => Entry::Vacant(VacantEntry {
                 header: self,
-                bucket,
+                vacancy,
                 key: key.clone(),
             }),
             Ok(bucket) => Entry::Occupied(OccupiedEntry {
@@ -418,7 +619,7 @@ impl<'a> OccupiedEntry<'a> {
         let split = self.header.split();
         unsafe {
             let index = if has_table(split.cap) {
-                *split.table.get_unchecked(self.bucket as usize) as usize
+                split.index_at(self.bucket)
             } else {
                 self.bucket as usize
             };
@@ -431,7 +632,7 @@ impl<'a> OccupiedEntry<'a> {
         let split = self.header.reborrow().split_mut();
         unsafe {
             let index = if has_table(split.cap) {
-                *split.table.get_unchecked(self.bucket as usize) as usize
+                split.as_ref().index_at(self.bucket)
             } else {
                 self.bucket as usize
             };
@@ -444,7 +645,7 @@ impl<'a> OccupiedEntry<'a> {
         let split = self.header.split_mut();
         unsafe {
             let index = if has_table(split.cap) {
-                *split.table.get_unchecked(self.bucket as usize) as usize
+                split.as_ref().index_at(self.bucket)
             } else {
                 self.bucket as usize
             };
@@ -499,7 +700,7 @@ impl<'a> OccupiedEntry<'a> {
 /// A view into a vacant entry in an [`IObject`]. It is part of the [`Entry`] enum.
 pub struct VacantEntry<'a> {
     header: ThinMut<'a, Header>,
-    bucket: u32,
+    vacancy: Vacancy,
     key: IString,
 }
 
@@ -530,7 +731,7 @@ impl<'a> VacantEntry<'a> {
         unsafe {
             let index = self.header.push(self.key, value.into());
             let mut split = self.header.split_mut();
-            split.shift(self.bucket, index);
+            split.shift(self.vacancy, index);
             &mut split.items.last_mut().unwrap().value
         }
     }
@@ -660,7 +861,7 @@ impl IObject {
                 let mut hd_mut = ThinMut::new(hd);
                 let hash_ptr = hd_mut.hashes_ptr_mut();
                 for i in 0..hash_capacity(cap) {
-                    hash_ptr.add(i).write(u32::MAX);
+                    hash_ptr.add(i).write(EMPTY_SLOT);
                 }
             }
             Ok(hd)
@@ -774,9 +975,9 @@ impl IObject {
             unsafe {
                 let mut hd = self.header_mut();
                 for (k, v) in old_obj {
-                    if let Err(bucket) = hd.split().find_bucket(&k) {
+                    if let Err(vacancy) = hd.split().find_bucket(&k) {
                         let index = hd.push(k, v);
-                        hd.reborrow().split_mut().shift(bucket, index);
+                        hd.reborrow().split_mut().shift(vacancy, index);
                     }
                 }
             }
@@ -1166,7 +1367,7 @@ impl ObjectIndex for &IString {
             // Safety: Bucket index is valid
             unsafe {
                 let index = if has_table(hd.cap) {
-                    *hd.table.get_unchecked(bucket as usize) as usize
+                    hd.index_at(bucket)
                 } else {
                     bucket as usize
                 };
@@ -1188,7 +1389,7 @@ impl ObjectIndex for &IString {
                 // Safety: Bucket index is valid
                 unsafe {
                     let index = if has_table(hd.cap) {
-                        *hd.table.get_unchecked(bucket as usize) as usize
+                        hd.as_ref().index_at(bucket)
                     } else {
                         bucket as usize
                     };
@@ -1544,6 +1745,309 @@ mod tests {
                 }
             }
             assert_eq!(x, IObject::new());
+        }
+    }
+
+    // --- Probe distances stored in the table slot ---
+
+    // The table algorithm before distances were stored, on a plain index table: the reference
+    // for which bucket every key occupies. `keys[i]` is the key of item `i`.
+    struct Model {
+        hash_cap: usize,
+        table: Vec<u32>,
+        keys: Vec<IString>,
+    }
+
+    impl Model {
+        fn new(cap: u32) -> Self {
+            let hash_cap = hash_capacity(cap);
+            Self {
+                hash_cap,
+                table: vec![u32::MAX; hash_cap],
+                keys: Vec::new(),
+            }
+        }
+        fn find(&self, key: &IString) -> Result<usize, usize> {
+            let home = hash_bucket(key, self.hash_cap);
+            for i in 0..self.hash_cap {
+                let bucket = (home + i) % self.hash_cap;
+                let index = self.table[bucket];
+                if index == u32::MAX {
+                    return Err(bucket);
+                }
+                let k = &self.keys[index as usize];
+                if k == key {
+                    return Ok(bucket);
+                }
+                let dist = (bucket + self.hash_cap - hash_bucket(k, self.hash_cap)) % self.hash_cap;
+                if dist < i {
+                    return Err(bucket);
+                }
+            }
+            unreachable!("a table always has an empty bucket")
+        }
+        fn insert(&mut self, key: &IString) {
+            if let Err(bucket) = self.find(key) {
+                let mut index = self.keys.len() as u32;
+                self.keys.push(key.clone());
+                for i in 0..self.hash_cap {
+                    if index == u32::MAX {
+                        return;
+                    }
+                    mem::swap(&mut self.table[(bucket + i) % self.hash_cap], &mut index);
+                }
+            }
+        }
+        fn remove(&mut self, key: &IString) {
+            if let Ok(bucket) = self.find(key) {
+                let index = mem::replace(&mut self.table[bucket], u32::MAX) as usize;
+                let mut prev = bucket;
+                for i in 1..self.hash_cap {
+                    let b = (bucket + i) % self.hash_cap;
+                    let resident = self.table[b];
+                    if resident == u32::MAX
+                        || hash_bucket(&self.keys[resident as usize], self.hash_cap) == b
+                    {
+                        break;
+                    }
+                    self.table.swap(prev, b);
+                    prev = b;
+                }
+                let last = self.keys.len() - 1;
+                if last != index {
+                    let b = self.table.iter().position(|&i| i == last as u32).unwrap();
+                    self.table[b] = index as u32;
+                    self.keys.swap(index, last);
+                }
+                self.keys.pop();
+            }
+        }
+    }
+
+    // Every key sits in the bucket the reference puts it in, and every packed slot carries the
+    // key's real probe distance, saturated at 255.
+    fn assert_matches_model(obj: &IObject, model: &Model) {
+        let split = obj.header().split();
+        assert_eq!(split.table.len(), model.hash_cap);
+        assert!(obj.keys().eq(model.keys.iter()));
+        for (bucket, (&slot, &expected)) in split.table.iter().zip(&model.table).enumerate() {
+            if expected == u32::MAX {
+                assert_eq!(slot, EMPTY_SLOT, "bucket {bucket}");
+                continue;
+            }
+            assert_ne!(slot, EMPTY_SLOT, "bucket {bucket}");
+            assert_eq!(slot & index_mask(split.cap), expected, "bucket {bucket}");
+            if is_packed(split.cap) {
+                let home = hash_bucket(&model.keys[expected as usize], model.hash_cap);
+                let dist = probe_distance(bucket, home, model.hash_cap);
+                assert_eq!(
+                    slot >> DIST_SHIFT,
+                    cmp::min(dist, DIST_SATURATED as usize) as u32,
+                    "bucket {bucket}"
+                );
+            }
+        }
+    }
+
+    fn test_key(i: usize) -> IString {
+        // Inline (short) and heap (long) keys.
+        if i % 3 == 0 {
+            IString::intern(&format!("k{i}"))
+        } else {
+            IString::intern(&format!("a_longer_object_key_{i}"))
+        }
+    }
+
+    fn check_random_ops(cap: u32, seed: u64, check_every: usize) {
+        use rand::prelude::*;
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let universe: Vec<IString> = (0..cap as usize * 2).map(test_key).collect();
+        let mut obj = IObject::with_capacity(cap as usize).unwrap();
+        let mut model = Model::new(cap);
+        for op in 0..cap as usize * 6 {
+            let key = universe.choose(&mut rng).unwrap();
+            // Fill the object first, then churn at a high load factor.
+            let insert = obj.len() < cap && (op < cap as usize * 2 || rng.gen_bool(0.5));
+            match (insert, rng.gen_range(0..3)) {
+                (true, 0) => {
+                    obj.insert(key.clone(), op).unwrap();
+                    model.insert(key);
+                }
+                (true, 1) => {
+                    obj.entry(key.clone()).unwrap().or_insert(IValue::NULL);
+                    model.insert(key);
+                }
+                (true, _) => {
+                    obj.entry_or_clone(key).unwrap().or_insert(IValue::NULL);
+                    model.insert(key);
+                }
+                (false, 0) => {
+                    assert_eq!(obj.remove(key).is_some(), model.find(key).is_ok());
+                    model.remove(key);
+                }
+                // `entry` grows a full object for an absent key; keep the capacity fixed.
+                (false, 1) if obj.len() < cap || model.find(key).is_ok() => {
+                    if let Entry::Occupied(occ) = obj.entry(key.clone()).unwrap() {
+                        assert_eq!(occ.key(), key);
+                        occ.remove();
+                    }
+                    model.remove(key);
+                }
+                (false, _) => {
+                    assert_eq!(obj.get(key).is_some(), model.find(key).is_ok());
+                    assert_eq!(obj.get_mut(key).is_some(), model.find(key).is_ok());
+                }
+            }
+            assert_eq!(obj.capacity(), cap, "the object must not grow");
+            if op % check_every == 0 {
+                assert_matches_model(&obj, &model);
+            }
+        }
+        assert_matches_model(&obj, &model);
+        for key in &universe {
+            assert_eq!(obj.get(key).is_some(), model.find(key).is_ok());
+        }
+        // `retain` removes through `find_bucket_from_index`.
+        let mut keep = false;
+        obj.retain(|_, _| {
+            keep = !keep;
+            keep
+        });
+        let removed: Vec<IString> = model
+            .keys
+            .iter()
+            .filter(|k| !obj.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in &removed {
+            model.remove(key);
+        }
+        assert_eq!(obj.len() as usize, model.keys.len());
+        for key in &model.keys {
+            assert!(obj.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn packed_table_matches_reference_buckets() {
+        for (seed, cap) in [9, 10, 11, 12, 16, 28, 54, 128].into_iter().enumerate() {
+            assert!(is_packed(cap));
+            check_random_ops(cap, seed as u64, 1);
+        }
+    }
+
+    // Too slow for miri
+    #[cfg(not(miri))]
+    #[test]
+    fn large_tables_match_reference_buckets() {
+        assert!(is_packed(PACKED_CAP_MAX) && !is_packed(PACKED_CAP_MAX + 1));
+        for (seed, cap) in [300, 1000, PACKED_CAP_MAX, PACKED_CAP_MAX + 1, 5000]
+            .into_iter()
+            .enumerate()
+        {
+            check_random_ops(cap, 100 + seed as u64, 97);
+        }
+    }
+
+    // Keys of one home bucket, so that probe distances pass the 8-bit field.
+    #[cfg(not(miri))]
+    fn keys_with_home(home: usize, hash_cap: usize, count: usize, prefix: &str) -> Vec<IString> {
+        let mut keys = Vec::new();
+        for i in 0.. {
+            let text = format!("{prefix}_{i}");
+            let mut hasher = DefaultHasher::new();
+            text.as_str().hash(&mut hasher);
+            if hasher.finish() as usize % hash_cap == home {
+                let key = IString::intern(&text);
+                assert_eq!(hash_bucket(&key, hash_cap), home);
+                keys.push(key);
+                if keys.len() == count {
+                    break;
+                }
+            }
+        }
+        keys
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn saturated_probe_distances_stay_correct() {
+        let cap = 600;
+        let hash_cap = hash_capacity(cap);
+        assert!(is_packed(cap));
+        // The second cluster starts in the last bucket and wraps around the table end.
+        for home in [0, hash_cap - 1] {
+            let cluster = keys_with_home(home, hash_cap, 320, "cluster");
+            let absent = keys_with_home(home, hash_cap, 8, "absent");
+            let others: Vec<IString> = (0..200).map(test_key).collect();
+
+            let mut obj = IObject::with_capacity(cap as usize).unwrap();
+            let mut model = Model::new(cap);
+            for (i, key) in cluster.iter().enumerate() {
+                obj.insert(key.clone(), i).unwrap();
+                model.insert(key);
+                if let Some(other) = others.get(i) {
+                    obj.entry_or_clone(other).unwrap().or_insert(IValue::NULL);
+                    model.insert(other);
+                }
+            }
+            assert_matches_model(&obj, &model);
+            let max_dist = obj.header().split().table.iter().map(|s| s >> DIST_SHIFT);
+            assert_eq!(max_dist.filter(|&d| d != 0xFF).max(), Some(254));
+            assert!(obj.header().split().table.iter().filter(|&&s| s != EMPTY_SLOT).any(|&s| s >= SATURATED_SLOT));
+
+            // Hits beyond step 254, and misses that walk the whole cluster.
+            for (i, key) in cluster.iter().enumerate() {
+                assert_eq!(obj.get(key), Some(&IValue::from(i)));
+                assert!(obj.get_mut(key).is_some());
+            }
+            for key in &absent {
+                assert!(obj.get(key).is_none());
+                assert!(matches!(obj.entry(key.clone()).unwrap(), Entry::Vacant(_)));
+                assert!(obj.remove(key).is_none());
+            }
+
+            // Remove from the front: every removal shifts the saturated region back by one.
+            for key in &cluster[..40] {
+                assert!(obj.remove(key).is_some());
+                model.remove(key);
+                assert_matches_model(&obj, &model);
+            }
+            // Remove from the back, and one from the middle.
+            for key in cluster[300..].iter().chain(&cluster[150..151]) {
+                assert!(obj.remove(key).is_some());
+                model.remove(key);
+                assert_matches_model(&obj, &model);
+            }
+            // Insert into the saturated region again.
+            for key in absent.iter().chain(&cluster[..40]) {
+                obj.insert(key.clone(), IValue::NULL).unwrap();
+                model.insert(key);
+                assert_matches_model(&obj, &model);
+            }
+            for key in &others {
+                assert!(obj.contains_key(key));
+            }
+            // A clone and a resized copy rebuild the same table for the same order of keys.
+            let mut rebuilt = Model::new(obj.len());
+            for key in obj.keys() {
+                rebuilt.insert(key);
+            }
+            assert_matches_model(&obj.clone(), &rebuilt);
+            obj.shrink_to_fit();
+            assert_matches_model(&obj, &rebuilt);
+        }
+    }
+
+    #[test]
+    fn stored_distances_add_no_bytes() {
+        // The slot is still a `u32` and the vacancy rides in `VacantEntry`'s former padding.
+        assert_eq!(mem::size_of::<VacantEntry>(), 24);
+        assert_eq!(mem::size_of::<OccupiedEntry>(), 16);
+        assert_eq!(mem::size_of::<Entry>(), 24);
+        for (cap, size) in [(9, 200), (16, 344), (28, 600), (128, 2696)] {
+            assert_eq!(IObject::layout(cap).unwrap().size(), size);
         }
     }
 }
