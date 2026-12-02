@@ -88,7 +88,7 @@ pub fn append_compact(out: &mut Vec<u8>, value: &IValue) {
         DestructuredRef::String(s) => put_string(out, false, s.as_str(), false),
         DestructuredRef::Object(o) => compact_object(out, o),
         DestructuredRef::Array(a) => compact_array(out, a),
-        _ => compact_other(out, value),
+        other => compact_scalar(out, other),
     }
 }
 
@@ -103,7 +103,7 @@ fn compact_object(out: &mut Vec<u8>, o: &IObject) {
             DestructuredRef::String(s) => put_string(out, false, s.as_str(), false),
             DestructuredRef::Object(o) => compact_object(out, o),
             DestructuredRef::Array(a) => compact_array(out, a),
-            _ => compact_other(out, v),
+            other => compact_scalar(out, other),
         }
     }
     out.push(b'}');
@@ -126,7 +126,7 @@ fn compact_array(out: &mut Vec<u8>, a: &IArray) {
                 match other {
                     DestructuredRef::Object(o) => compact_object(out, o),
                     DestructuredRef::Array(a) => compact_array(out, a),
-                    _ => compact_other(out, v),
+                    other => compact_scalar(out, other),
                 }
             }
         }
@@ -135,10 +135,28 @@ fn compact_array(out: &mut Vec<u8>, a: &IArray) {
     out.push(b']');
 }
 
-/// `null`, booleans and numbers, through the formatter's own methods.
+/// `null`, booleans and numbers, through the formatter's own methods:
+/// `null` and booleans in line, numbers out of line.
+#[inline(always)]
+fn compact_scalar(out: &mut Vec<u8>, value: DestructuredRef<'_>) {
+    match value {
+        DestructuredRef::Null => CompactFormatter.write_null(out),
+        DestructuredRef::Bool(b) => CompactFormatter.write_bool(out, b),
+        DestructuredRef::Number(n) => {
+            compact_number(out, n);
+            Ok(())
+        }
+        // Strings and containers are written by the callers.
+        DestructuredRef::String(s) => write_str(out, &mut CompactFormatter, s.as_str()),
+        DestructuredRef::Array(a) => write_array(out, &mut CompactFormatter, a),
+        DestructuredRef::Object(o) => write_object(out, &mut CompactFormatter, o),
+    }
+    .expect("writing to a Vec cannot fail");
+}
+
 #[inline(never)]
-fn compact_other(out: &mut Vec<u8>, value: &IValue) {
-    write_value(out, &mut CompactFormatter, value).expect("writing to a Vec cannot fail");
+fn compact_number(out: &mut Vec<u8>, n: &INumber) {
+    write_number(out, &mut CompactFormatter, n).expect("writing to a Vec cannot fail");
 }
 
 #[inline(never)]
