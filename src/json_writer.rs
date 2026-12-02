@@ -85,7 +85,7 @@ pub fn to_vec(value: &IValue) -> Vec<u8> {
 /// typed arrays always go through [`CompactFormatter`].
 pub fn append_compact(out: &mut Vec<u8>, value: &IValue) {
     match value.destructure_ref() {
-        DestructuredRef::String(s) => put_string(out, false, s.as_str(), false),
+        DestructuredRef::String(s) => put_istring(out, false, s, false),
         DestructuredRef::Object(o) => compact_object(out, o),
         DestructuredRef::Array(a) => compact_array(out, a),
         other => compact_scalar(out, other),
@@ -96,11 +96,11 @@ fn compact_object(out: &mut Vec<u8>, o: &IObject) {
     out.push(b'{');
     let mut first = true;
     for (k, v) in o {
-        put_string(out, !first, k.as_str(), true);
+        put_istring(out, !first, k, true);
         first = false;
         // Leaf strings are written here rather than through a call.
         match v.destructure_ref() {
-            DestructuredRef::String(s) => put_string(out, false, s.as_str(), false),
+            DestructuredRef::String(s) => put_istring(out, false, s, false),
             DestructuredRef::Object(o) => compact_object(out, o),
             DestructuredRef::Array(a) => compact_array(out, a),
             other => compact_scalar(out, other),
@@ -118,7 +118,7 @@ fn compact_array(out: &mut Vec<u8>, a: &IArray) {
     let mut first = true;
     for v in items {
         match v.destructure_ref() {
-            DestructuredRef::String(s) => put_string(out, !first, s.as_str(), false),
+            DestructuredRef::String(s) => put_istring(out, !first, s, false),
             other => {
                 if !first {
                     out.push(b',');
@@ -165,9 +165,23 @@ fn compact_other_array(out: &mut Vec<u8>, a: &IArray) {
 }
 
 /// Appends `[,]"s"[:]`: the comma when `comma`, the colon when `colon`.
+/// [`put_string`] for an [`IString`]: a string marked escape-free (EXP-043d) is copied without
+/// the check.
+#[inline(always)]
+fn put_istring(out: &mut Vec<u8>, comma: bool, s: &IString, colon: bool) {
+    let (text, clean) = s.as_str_escape_free();
+    if clean {
+        if !fused::try_put_string::<false>(out, comma, text, colon) {
+            put_string_generic(out, comma, text, colon);
+        }
+    } else {
+        put_string(out, comma, text, colon);
+    }
+}
+
 #[inline(always)]
 fn put_string(out: &mut Vec<u8>, comma: bool, s: &str, colon: bool) {
-    if !fused::try_put_string(out, comma, s, colon) {
+    if !fused::try_put_string::<true>(out, comma, s, colon) {
         put_string_generic(out, comma, s, colon);
     }
 }
@@ -196,7 +210,12 @@ mod fused {
     /// escaping. Otherwise returns false and leaves `out` as it was (bytes
     /// may have been written past its length, which is not observable).
     #[inline(always)]
-    pub(super) fn try_put_string(out: &mut Vec<u8>, comma: bool, s: &str, colon: bool) -> bool {
+    pub(super) fn try_put_string<const CHECK: bool>(
+        out: &mut Vec<u8>,
+        comma: bool,
+        s: &str,
+        colon: bool,
+    ) -> bool {
         let n = s.len();
         let len = out.len();
         // `n + 4` cannot overflow: `s` is an allocation of `n` bytes.
@@ -217,8 +236,12 @@ mod fused {
             let quote = start.add(comma);
             quote.write(b'"');
             let body = quote.add(1);
-            if !copy_check(s.as_ptr(), n, body) {
-                return false;
+            if CHECK {
+                if !copy_check(s.as_ptr(), n, body) {
+                    return false;
+                }
+            } else {
+                copy_only(s.as_ptr(), n, body);
             }
             let close = body.add(n);
             close.write(b'"');
@@ -226,6 +249,42 @@ mod fused {
             out.set_len(len + comma + n + 2 + colon);
         }
         true
+    }
+
+    /// [`copy_check`] without the check, for strings known to need no escaping.
+    ///
+    /// # Safety
+    ///
+    /// As [`copy_check`].
+    #[inline(always)]
+    unsafe fn copy_only(src: *const u8, n: usize, dst: *mut u8) {
+        if n >= 16 {
+            let mut i = 0;
+            while i + 16 <= n {
+                let v = src.add(i).cast::<u128>().read_unaligned();
+                dst.add(i).cast::<u128>().write_unaligned(v);
+                i += 16;
+            }
+            if i != n {
+                let v = src.add(n - 16).cast::<u128>().read_unaligned();
+                dst.add(n - 16).cast::<u128>().write_unaligned(v);
+            }
+        } else if n >= 8 {
+            let a = src.cast::<u64>().read_unaligned();
+            let b = src.add(n - 8).cast::<u64>().read_unaligned();
+            dst.cast::<u64>().write_unaligned(a);
+            dst.add(n - 8).cast::<u64>().write_unaligned(b);
+        } else if n >= 4 {
+            let a = src.cast::<u32>().read_unaligned();
+            let b = src.add(n - 4).cast::<u32>().read_unaligned();
+            dst.cast::<u32>().write_unaligned(a);
+            dst.add(n - 4).cast::<u32>().write_unaligned(b);
+        } else if n > 0 {
+            let (a, b, c) = (src.read(), src.add(n / 2).read(), src.add(n - 1).read());
+            dst.write(a);
+            dst.add(n / 2).write(b);
+            dst.add(n - 1).write(c);
+        }
     }
 
     /// A word whose lanes need no escaping, used to fill unused lanes.
