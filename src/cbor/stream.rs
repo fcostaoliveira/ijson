@@ -220,7 +220,14 @@ pub struct StreamEncoder<D: StringDictionary = AddressDictionary> {
 impl StreamEncoder {
     /// Creates an encoder that has defined nothing yet.
     pub fn new(config: StreamEncoderConfig) -> Self {
-        Self::with_dictionary(config, AddressDictionary::default())
+        // An unbudgeted encoder reuses this thread's spare table: RedisJSON creates one per
+        // self-contained value (DUMP, MIGRATE, keyless saves).
+        let dictionary = if config.table_budget_bytes == usize::MAX {
+            AddressDictionary::reusing_spare()
+        } else {
+            AddressDictionary::default()
+        };
+        Self::with_dictionary(config, dictionary)
     }
 
     /// Creates an encoder with the supplied dictionary, clearing any old entries.

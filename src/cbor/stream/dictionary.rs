@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::num::NonZeroUsize;
 
 use hashbrown::HashMap;
@@ -104,9 +105,40 @@ impl<D: StringDictionary + ?Sized> StringDictionary for Box<D> {
 #[derive(Debug, Default)]
 pub struct AddressDictionary {
     pub(super) entries: AddressTable,
+    /// Hands the table back to this thread's spare slot when dropped.
+    recycle: bool,
+}
+
+/// Largest table kept as this thread's spare, in bytes of [`table_bytes`]: 4096 entries.
+const SPARE_MAX_BYTES: usize = 4096 / 7 * 8 * 17 + 16;
+
+thread_local! {
+    /// One emptied table, kept between the unbudgeted encoders of this thread.
+    static SPARE: Cell<Option<AddressTable>> = const { Cell::new(None) };
+}
+
+impl Drop for AddressDictionary {
+    fn drop(&mut self) {
+        if self.recycle && self.used_bytes() <= SPARE_MAX_BYTES {
+            let mut table = std::mem::take(&mut self.entries);
+            table.clear();
+            // A thread that is exiting has no slot left; the table is then freed.
+            let _ = SPARE.try_with(|spare| spare.set(Some(table)));
+        }
+    }
 }
 
 impl AddressDictionary {
+    /// A dictionary for an encoder without a budget, whose table is the thread's spare when
+    /// there is one. An unbudgeted encoder (a self-contained value) never asks how much room
+    /// the table has, so a table that is already grown changes no choice: only the growth
+    /// and allocation of a new table per value are saved. Its table goes back to the spare slot
+    /// when it is dropped, unless it is larger than [`SPARE_MAX_BYTES`].
+    pub(super) fn reusing_spare() -> Self {
+        let entries = SPARE.try_with(Cell::take).ok().flatten().unwrap_or_default();
+        Self { entries, recycle: true }
+    }
+
     /// Heap bytes held by the ID table.
     pub(super) fn used_bytes(&self) -> usize {
         table_bytes(self.entries.capacity())
