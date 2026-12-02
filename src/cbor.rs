@@ -432,7 +432,7 @@ impl<'de> serde::de::Visitor<'de> for ValueSeed<'_, '_> {
         self.convert(value.into())
     }
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<IValue, E> {
-        Ok(IString::from(value).into())
+        Ok(IString::intern_scanned(value).into())
     }
     fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<IValue, E> {
         Err(self.context.fail(CborDecodeError::InvalidValue))
@@ -698,7 +698,7 @@ impl<'de> serde::de::Visitor<'de> for KeySeed<'_, '_> {
     }
 
     fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<IString, E> {
-        Ok(IString::from(key))
+        Ok(IString::intern_scanned(key))
     }
 
     fn visit_enum<A: serde::de::EnumAccess<'de>>(self, access: A) -> Result<IString, A::Error> {
