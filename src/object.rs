@@ -68,7 +68,7 @@ struct KeyValuePair {
 const SMALL_OBJECT_THRESHOLD: u32 = 8;
 
 /// Table-mode objects with at most this many items are scanned by tagged word for an inline
-/// `&str` probe before the hashed probe (`SplitHeader::find_item_str`).
+/// `&str` probe instead of the hashed probe (`SplitHeader::find_item_str`).
 const WORD_SCAN_MAX_ITEMS: usize = 16;
 
 /// Whether an object of this capacity carries a hash table.
@@ -196,11 +196,14 @@ impl<'a> SplitHeader<'a> {
     }
     // Item index holding a `&str` probe. In table mode, when the object has at most
     // `WORD_SCAN_MAX_ITEMS` items and the probe would be an inline string, scan the items
-    // comparing tagged words first: no SipHash and no division. Keys are unique by content, so a
-    // word match is the key. The probe's word is built only here, so lookups in no-table or
-    // larger objects pay nothing for it. Without a match, fall back to the hashed probe, which
-    // also finds a short key that is resident as a heap string (re-allocated by defrag) and
-    // settles misses.
+    // comparing tagged words: no SipHash and no division. Keys are unique by content, so a word
+    // match is the key. The probe's word is built only here, so lookups in no-table or larger
+    // objects pay nothing for it.
+    //
+    // Without a word match the scan also settles the miss: a resident key with the probe's bytes
+    // is either inline, with the probe's word, or a heap string (a short key re-allocated by
+    // defrag). So only heap residents are left to check, by length first, which keeps a miss off
+    // the hashed probe too.
     #[inline]
     fn find_item_str(&self, key: &str) -> Option<usize> {
         if !has_table(self.cap) {
@@ -212,6 +215,10 @@ impl<'a> SplitHeader<'a> {
                 if let Some(i) = self.items.iter().position(|kvp| kvp.key.raw_word() == word) {
                     return Some(i);
                 }
+                return self
+                    .items
+                    .iter()
+                    .position(|kvp| !kvp.key.is_inline_word() && kvp.key.as_str() == key);
             }
         }
         // Safety: the bucket returned by `find_occupied` is valid and occupied.
