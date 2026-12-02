@@ -21,13 +21,23 @@ use crate::{
 #[repr(align(8))]
 struct Header {
     rc: AtomicU32,
-    // We use 32 bits for the length, which allows up to 4 GiB (safely covers 512MB)
+    // The low 31 bits are the length, which allows up to 2 GiB (safely covers 512MB). The top
+    // bit is `ESCAPE_FREE`.
     len: u32,
 }
 
+/// Set in `Header::len` when no byte of the string needs escaping in JSON text (`"`, `\` or a
+/// byte below 0x20). Computed once, when the string is allocated (interned); a function of the
+/// bytes only, so equal strings carry equal bits. The JSON writer then copies the string without
+/// scanning it. Clear means "may need escaping": the writer scans as before.
+const ESCAPE_FREE: u32 = 1 << 31;
+
 trait HeaderRef<'a>: ThinRefExt<'a, Header> {
     fn len(&self) -> usize {
-        self.len as usize
+        (self.len & !ESCAPE_FREE) as usize
+    }
+    fn escape_free(&self) -> bool {
+        self.len & ESCAPE_FREE != 0
     }
     fn str_ptr(&self) -> *const u8 {
         // Safety: pointers to the end of structs are allowed
@@ -260,14 +270,15 @@ impl IString {
     }
 
     fn alloc<A: FnOnce(Layout) -> *mut u8>(s: &str, allocator: A) -> *mut Header {
-        assert!((s.len()) < u32::MAX as usize);
+        assert!(s.len() < ESCAPE_FREE as usize);
+        let escape_free = crate::json_writer::find_escape(s.as_bytes(), 0).is_none();
         unsafe {
             let ptr = allocator(
                 Self::layout(s.len()).expect("layout is expected to return a valid value"),
             )
             .cast::<Header>();
             ptr.write(Header {
-                len: s.len() as u32,
+                len: s.len() as u32 | if escape_free { ESCAPE_FREE } else { 0 },
                 rc: AtomicU32::new(0),
             });
             let hd = ThinMut::new(ptr);
@@ -397,6 +408,19 @@ impl IString {
             unsafe { self.extract_inline_str() }
         } else {
             self.header().str()
+        }
+    }
+
+    /// This string, and `true` if it is known to hold no byte that needs escaping in JSON text
+    /// (heap strings carry that bit from interning). `false` means "not known": inline and
+    /// empty strings, and heap strings that do contain such a byte.
+    #[inline]
+    pub(crate) fn as_str_escape_free(&self) -> (&str, bool) {
+        if self.is_inline() {
+            (unsafe { self.extract_inline_str() }, false)
+        } else {
+            let hd = self.header();
+            (hd.str(), hd.escape_free())
         }
     }
 
@@ -643,6 +667,47 @@ impl<A: DefragAllocator> Defrag<A> for IString {
 mod tests {
     use super::*;
     use mockalloc::record_allocs;
+
+    #[test]
+    fn escape_free_bit_is_set_from_the_bytes_and_hidden_from_len() {
+        let cases: &[(&str, bool)] = &[
+            ("a clean heap string", true),
+            ("unicode \u{e9}\u{4e2d}\u{1f600} clean", true),
+            ("quote \" inside", false),
+            ("backslash \\ inside", false),
+            ("newline \n inside", false),
+            ("control \u{1f} inside", false),
+            ("delete \u{7f} is not escaped", true),
+            ("ends with a quote\"", false),
+            ("\u{0}starts with nul", false),
+        ];
+        for &(text, clean) in cases {
+            let s = IString::intern(text);
+            assert_eq!(s.len(), text.len(), "{text:?}");
+            assert_eq!(s.as_str(), text);
+            assert_eq!(s.as_str_escape_free(), (text, clean), "{text:?}");
+            // A second reference to the same interned string sees the same bit.
+            assert_eq!(IString::intern(text).as_str_escape_free(), (text, clean));
+        }
+        // Inline and empty strings are never marked.
+        assert_eq!(
+            IString::intern("short").as_str_escape_free(),
+            ("short", false)
+        );
+        assert_eq!(IString::intern("").as_str_escape_free(), ("", false));
+    }
+
+    #[test]
+    fn escape_free_bit_does_not_change_the_layout_or_footprint() {
+        assert_eq!(mem::size_of::<Header>(), 8);
+        let text = "a clean heap string of some length";
+        let s = IString::intern(text);
+        assert!(s.as_str_escape_free().1);
+        assert_eq!(
+            s.mem_allocated(),
+            IString::layout(text.len()).unwrap().size() as f64
+        );
+    }
 
     // EXP-021: `drop` unregisters a heap string with one `take`; these pin the cases.
     #[test]
