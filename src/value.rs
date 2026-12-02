@@ -280,6 +280,16 @@ impl IValue {
     fn is_ptr(&self) -> bool {
         self.ptr_usize() >= ALIGNMENT
     }
+    /// `true` for an integer stored in the handle itself (61-bit range, no allocation).
+    #[inline]
+    pub(crate) fn is_inline_int(&self) -> bool {
+        self.ptr_usize() % ALIGNMENT == TypeTag::InlineInt as usize
+    }
+    /// The tagged word of an inline integer: the value is `bits as i64 >> TAG_SIZE_BITS`.
+    #[inline]
+    pub(crate) fn inline_int_bits(&self) -> usize {
+        self.ptr_usize()
+    }
     fn type_tag(&self) -> TypeTag {
         self.ptr_usize().into()
     }
