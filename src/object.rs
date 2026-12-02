@@ -1568,11 +1568,17 @@ mod tests {
         assert!(IObject::with_capacity(Header::MAX_CAP as usize + 1).is_err());
         assert!(IObject::with_capacity(u32::MAX as usize).is_err());
         let hd = Header::new(3, Header::MAX_CAP).unwrap();
-        assert_eq!((hd.len(), hd.cap(), hd.heap_short_key()), (3, Header::MAX_CAP, false));
+        assert_eq!(
+            (hd.len(), hd.cap(), hd.heap_short_key()),
+            (3, Header::MAX_CAP, false)
+        );
         let mut hd = hd;
         hd.set_heap_short_key();
         hd.set_len(7);
-        assert_eq!((hd.len(), hd.cap(), hd.heap_short_key()), (7, Header::MAX_CAP, true));
+        assert_eq!(
+            (hd.len(), hd.cap(), hd.heap_short_key()),
+            (7, Header::MAX_CAP, true)
+        );
     }
 
     #[test]

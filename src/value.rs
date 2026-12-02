@@ -1442,13 +1442,24 @@ mod tests_defrag {
             obj.insert(heap_id.clone(), IValue::from(-1));
             let cloned = obj.clone();
             for o in [&obj, &cloned] {
-                assert_eq!(o.get("id").and_then(IValue::to_i64), Some(-1), "{n}: get id");
-                assert_eq!(o.get(&IString::intern("id")).and_then(IValue::to_i64), Some(-1));
+                assert_eq!(
+                    o.get("id").and_then(IValue::to_i64),
+                    Some(-1),
+                    "{n}: get id"
+                );
+                assert_eq!(
+                    o.get(&IString::intern("id")).and_then(IValue::to_i64),
+                    Some(-1)
+                );
                 assert!(o.get("qty").is_none(), "{n}: qty");
                 assert!(o.get("i").is_none(), "{n}: i");
             }
             assert_eq!(obj.get_mut("id").and_then(|v| v.to_i64()), Some(-1));
-            assert_eq!(obj.remove("id").and_then(|v| v.to_i64()), Some(-1), "{n}: remove id");
+            assert_eq!(
+                obj.remove("id").and_then(|v| v.to_i64()),
+                Some(-1),
+                "{n}: remove id"
+            );
             assert!(obj.get("id").is_none(), "{n}: id after remove");
         }
     }
