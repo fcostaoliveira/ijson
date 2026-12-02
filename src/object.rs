@@ -195,12 +195,10 @@ impl<'a> SplitHeader<'a> {
         Err(u32::MAX)
     }
     // Item index holding a `&str` probe. In table mode, when the object has at most
-    // `WORD_SCAN_MAX_ITEMS` items and the probe would be an inline string, scan the items
-    // comparing tagged words first: no SipHash and no division. Keys are unique by content, so a
-    // word match is the key. The probe's word is built only here, so lookups in no-table or
-    // larger objects pay nothing for it. Without a match, fall back to the hashed probe, which
-    // also finds a short key that is resident as a heap string (re-allocated by defrag) and
-    // settles misses.
+    // `WORD_SCAN_MAX_ITEMS` items and the probe would be an inline string, the items are
+    // scanned and the scan settles the lookup, hit or miss: no SipHash, no division and no
+    // table load. The probe's word is built only here, so lookups in no-table or larger
+    // objects pay nothing for it.
     #[inline]
     fn find_item_str(&self, key: &str) -> Option<usize> {
         if !has_table(self.cap) {
@@ -209,14 +207,29 @@ impl<'a> SplitHeader<'a> {
         if self.items.len() <= WORD_SCAN_MAX_ITEMS {
             let word = IString::inline_word_of(key);
             if word != 0 {
+                // Keys are unique by content and equal inline strings have equal words, so a
+                // word match is the key.
                 if let Some(i) = self.items.iter().position(|kvp| kvp.key.raw_word() == word) {
                     return Some(i);
                 }
+                return self.find_item_short_on_heap(key);
             }
         }
         // Safety: the bucket returned by `find_occupied` is valid and occupied.
         self.find_occupied(key)
             .map(|bucket| unsafe { *self.table.get_unchecked(bucket as usize) as usize })
+    }
+
+    // Second pass of the word scan, after no resident word matched an inline probe. No inline
+    // resident equals the probe (it would have had the probe's word), so only a resident that
+    // is not inline can: a short key that defrag re-allocated on the heap. Those are compared
+    // by length first, which every ordinary heap key (8 bytes or more) fails without a byte
+    // compare. Returning `None` here is a proven miss: the hashed probe is not needed.
+    #[inline(never)]
+    fn find_item_short_on_heap(&self, key: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|kvp| kvp.key.is_heap_or_empty() && kvp.key.as_str() == key)
     }
 
     // Lookup-only probe: the bucket (table mode) or item index (no-table mode) holding `key`.

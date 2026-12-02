@@ -1420,6 +1420,77 @@ mod tests_defrag {
         }
     }
 
+    // An inline probe on a 9..=16-item object is settled by the items scan alone (EXP-045e):
+    // every `&str` lookup must agree with a scan of the entries, for mixed inline, heap and
+    // empty keys, before and after defrag (which moves short keys to the heap).
+    #[test]
+    fn test_small_table_str_lookup_matches_entry_scan() {
+        let pool = [
+            "id", "name", "created_at", "qty", "", "shipping_address", "price", "status",
+            "é", "customer_id", "sku", "abcdefg", "abcdefgh", "tags", "last_login_timestamp",
+            "x", "vendor", "quantity", "ñame", "rating",
+        ];
+        let probes: Vec<String> = pool
+            .iter()
+            .flat_map(|k| {
+                [
+                    k.to_string(),
+                    format!("{k}_x"),
+                    format!("{k}x"),
+                    k.chars().rev().collect::<String>(),
+                    k.chars().skip(1).collect::<String>(),
+                    k.to_uppercase(),
+                ]
+            })
+            .chain(["a", "ab", "abc", "abcd", "abcde", "abcdef", "zzzzzzz", "\u{0}"].map(String::from))
+            .collect();
+        let check = |v: &mut IValue, stage: &str| {
+            let o = v.as_object_mut().unwrap();
+            let n = o.len();
+            for p in &probes {
+                let want = o
+                    .iter()
+                    .find(|(k, _)| k.as_str() == p.as_str())
+                    .and_then(|(_, v)| v.to_i64());
+                assert_eq!(
+                    o.get(p.as_str()).and_then(IValue::to_i64),
+                    want,
+                    "{stage} {n}: get {p:?}"
+                );
+                assert_eq!(
+                    o.get_mut(p.as_str()).and_then(|v| v.to_i64()),
+                    want,
+                    "{stage} {n}: get_mut {p:?}"
+                );
+                assert_eq!(
+                    o.get(&IString::intern(p)).and_then(IValue::to_i64),
+                    want,
+                    "{stage} {n}: get IString {p:?}"
+                );
+            }
+        };
+        for n in 8..=17 {
+            for start in [0, 3, 7] {
+                let mut obj = IObject::new();
+                for i in 0..n {
+                    let k = pool[(start + i) % pool.len()];
+                    obj.insert(k, IValue::from(i as i64)).unwrap();
+                }
+                assert_eq!(obj.len() as usize, n);
+                let mut v: IValue = obj.into();
+                check(&mut v, "before defrag");
+                let mut d = v.clone().defrag(&mut DummyDefragAllocator);
+                assert_eq!(v, d);
+                check(&mut d, "after defrag");
+                // Shrink below the bound and grow again: lookups stay consistent.
+                let o = d.as_object_mut().unwrap();
+                let k0 = pool[start % pool.len()];
+                assert!(o.remove(k0).is_some());
+                check(&mut d, "after remove");
+            }
+        }
+    }
+
     #[test]
     fn test_defrag_null() {
         test_defrag_generic(ijson!(null));

@@ -193,6 +193,12 @@ impl IString {
         0
     }
 
+    /// This build has no inline strings: every string is a heap string or the empty string.
+    #[inline]
+    pub(crate) fn is_heap_or_empty(&self) -> bool {
+        true
+    }
+
     /// This string's pointer, for identity comparisons.
     #[inline]
     pub(crate) fn raw_word(&self) -> usize {

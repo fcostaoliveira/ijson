@@ -339,6 +339,12 @@ impl IString {
         self.is_inline()
     }
 
+    /// Whether this string is not stored inline: a heap string or the static empty string.
+    #[inline]
+    pub(crate) fn is_heap_or_empty(&self) -> bool {
+        !self.is_inline()
+    }
+
     fn is_inline(&self) -> bool {
         (self.0.ptr_usize() % ALIGNMENT) == TypeTag::InlineString as usize
     }
