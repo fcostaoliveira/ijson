@@ -2183,6 +2183,44 @@ mod tests {
     use crate::IObject;
     use serde::Deserialize;
 
+    /// A typed array retagged by a non-numeric item ends with the capacity the
+    /// two-step promotion gave (promote at capacity == len, then `reserve(1)`):
+    /// `max(2 * len, 4)`, whatever the starting slack, through `push`,
+    /// `insert(0)` and `try_extend`, with the items preserved.
+    #[test]
+    fn test_retag_capacity_matches_two_step_promotion() {
+        for len in 1usize..=40 {
+            for slack in [0usize, 1, 7] {
+                for op in 0..3 {
+                    let mut arr = IArray::with_capacity(len + slack).unwrap();
+                    for i in 0..len {
+                        arr.push(IValue::from((i % 100) as i64)).unwrap();
+                    }
+                    assert_eq!(arr.header().type_tag(), ArrayTag::I8);
+                    let item = IValue::from("tag");
+                    match op {
+                        0 => arr.push(item).unwrap(),
+                        1 => arr.insert(0, item).unwrap(),
+                        _ => arr.try_extend(Some(item)).unwrap(),
+                    }
+                    assert_eq!(arr.header().type_tag(), ArrayTag::Heterogeneous);
+                    assert_eq!(arr.len() as usize, len + 1);
+                    assert_eq!(
+                        arr.capacity() as usize,
+                        (2 * len).max(4),
+                        "len {len} slack {slack} op {op}"
+                    );
+                    let nums: Vec<i64> = arr
+                        .iter()
+                        .filter_map(|v| v.as_number().and_then(|n| n.to_i64()))
+                        .collect();
+                    let want: Vec<i64> = (0..len).map(|i| (i % 100) as i64).collect();
+                    assert_eq!(nums, want);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_from_vec_memory_safety() {
         let vec_i32 = vec![1i32, 2, 3, 4, 5];
