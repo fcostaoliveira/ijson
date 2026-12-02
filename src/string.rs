@@ -23,15 +23,24 @@ use crate::{
 #[repr(align(8))]
 struct Header {
     rc: AtomicUsize,
-    // We use 48 bits for the length and 16 bits for the shard index.
+    // We use 47 bits for the length, 1 bit for `ESCAPE_FREE` (the top bit of `len_upper`) and
+    // 16 bits for the shard index.
     len_lower: u32,
     len_upper: u16,
     shard_index: u16,
 }
 
+/// Set in `Header::len_upper` when no byte of the string needs escaping in JSON text (`"`, `\`
+/// or a byte below 0x20). Computed once, when the string is allocated (interned); a function of
+/// the bytes only. The JSON writer then copies the string without scanning it.
+const ESCAPE_FREE: u16 = 1 << 15;
+
 trait HeaderRef<'a>: ThinRefExt<'a, Header> {
     fn len(&self) -> usize {
-        (u64::from(self.len_lower) | (u64::from(self.len_upper) << 32)) as usize
+        (u64::from(self.len_lower) | (u64::from(self.len_upper & !ESCAPE_FREE) << 32)) as usize
+    }
+    fn escape_free(&self) -> bool {
+        self.len_upper & ESCAPE_FREE != 0
     }
     fn shard_index(&self) -> usize {
         self.shard_index as usize
@@ -163,13 +172,15 @@ impl IString {
     }
 
     fn alloc(s: &str, shard_index: usize) -> *mut Header {
-        assert!((s.len() as u64) < (1 << 48));
+        assert!((s.len() as u64) < (1 << 47));
         assert!(shard_index < (1 << 16));
+        let escape_free = crate::json_writer::find_escape(s.as_bytes(), 0).is_none();
         unsafe {
             let ptr = alloc(Self::layout(s.len()).unwrap()).cast::<Header>();
             ptr.write(Header {
                 len_lower: s.len() as u32,
-                len_upper: ((s.len() as u64) >> 32) as u16,
+                len_upper: ((s.len() as u64) >> 32) as u16
+                    | if escape_free { ESCAPE_FREE } else { 0 },
                 shard_index: shard_index as u16,
                 rc: AtomicUsize::new(0),
             });
@@ -233,6 +244,15 @@ impl IString {
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.header().str()
+    }
+
+    /// This string, and `true` if it is known to hold no byte that needs escaping in JSON text
+    /// (set at interning). `false` means "not known": the empty string, and strings that do
+    /// contain such a byte.
+    #[inline]
+    pub(crate) fn as_str_escape_free(&self) -> (&str, bool) {
+        let hd = self.header();
+        (hd.str(), hd.escape_free())
     }
 
     /// Obtains a byte slice from this `IString`. This is a cheap operation.

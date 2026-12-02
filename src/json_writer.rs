@@ -27,7 +27,7 @@ use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
 
 use crate::array::ArraySliceRef;
 use crate::ser::find_shortest_roundtrip_f64;
-use crate::{DestructuredRef, IArray, INumber, IObject, IValue};
+use crate::{DestructuredRef, IArray, INumber, IObject, IString, IValue};
 
 /// Writes `value` as JSON text to `writer`, with the tokens laid out by
 /// `formatter`.
@@ -367,7 +367,7 @@ where
         DestructuredRef::Null => f.write_null(w),
         DestructuredRef::Bool(b) => f.write_bool(w, b),
         DestructuredRef::Number(n) => write_number(w, f, n),
-        DestructuredRef::String(s) => write_str(w, f, s.as_str()),
+        DestructuredRef::String(s) => write_istr(w, f, s),
         DestructuredRef::Array(a) => write_array(w, f, a),
         DestructuredRef::Object(o) => write_object(w, f, o),
     }
@@ -496,7 +496,7 @@ where
     let mut first = true;
     for (k, v) in o {
         f.begin_object_key(w, first)?;
-        write_str(w, f, k.as_str())?;
+        write_istr(w, f, k)?;
         f.end_object_key(w)?;
         f.begin_object_value(w)?;
         write_value(w, f, v)?;
@@ -504,6 +504,27 @@ where
         first = false;
     }
     f.end_object(w)
+}
+
+/// [`write_str`] for an [`IString`]: a heap string interned as escape-free (see
+/// `unsafe_string::ESCAPE_FREE`) is written as one fragment without scanning its bytes; the same
+/// single `write_string_fragment` call the scan makes for a clean string. Every other string is
+/// scanned.
+#[inline]
+fn write_istr<W, F>(w: &mut W, f: &mut F, s: &IString) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+    F: ?Sized + Formatter,
+{
+    let (s, escape_free) = s.as_str_escape_free();
+    if escape_free {
+        // The bit is set only on allocated (non-empty) strings, so the fragment is never empty.
+        f.begin_string(w)?;
+        f.write_string_fragment(w, s)?;
+        f.end_string(w)
+    } else {
+        write_str(w, f, s)
+    }
 }
 
 /// serde_json's `format_escaped_str`.
@@ -644,7 +665,7 @@ fn load_le(bytes: &[u8], at: usize) -> u64 {
 
 /// Index of the first byte at or after `from` that needs escaping.
 #[inline]
-fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
     let len = bytes.len();
     let mut i = from;
     if len - i < 8 {
@@ -753,6 +774,25 @@ mod tests {
                     assert_eq!(got.capacity(), want.capacity());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn escape_free_strings_are_written_unscanned_and_unchanged() {
+        // Both string implementations (default and `thread_safe`): the bit follows the bytes,
+        // and the output is serde_json's either way.
+        for text in [
+            "a clean string longer than seven bytes",
+            "needs \"escaping\" here",
+            "tab\there and more",
+            "unicode \u{e9}\u{4e2d}\u{1f600} clean",
+            "\u{1f}control first",
+        ] {
+            let s = IString::intern(text);
+            let clean = !text.bytes().any(needs_escape);
+            assert_eq!(s.as_str_escape_free(), (text, clean), "{text:?}");
+            let v: IValue = s.into();
+            assert_eq!(to_string(&v), serde_json::to_string(text).unwrap());
         }
     }
 
