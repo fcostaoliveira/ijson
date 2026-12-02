@@ -81,7 +81,12 @@ fn parse_all_ways(text: &str) {
 fn check_concat(v: &IValue) {
     let Some(s) = v.as_string() else { return };
     let s = s.as_str().to_owned();
-    for cut in (0..=s.len()).filter(|&i| s.is_char_boundary(i)).step_by(3) {
+    // At most about 16 cuts, so long strings do not make the target quadratic.
+    let step = (s.len() / 16).max(1);
+    for cut in (0..=s.len())
+        .step_by(step)
+        .filter(|&i| s.is_char_boundary(i))
+    {
         let (head, tail) = s.split_at(cut);
         let head_src = serde_json::to_string(head).unwrap();
         let mut de = serde_json::Deserializer::from_str(&head_src);
