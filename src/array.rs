@@ -811,6 +811,16 @@ impl IArray {
     /// Converts this array to a new type, promoting all existing elements.
     /// This is used for automatic type promotion when incompatible types are added.
     fn promote_to_type(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
+        self.promote_to_type_with_capacity(new_tag, 0)
+    }
+
+    /// As `promote_to_type`; when the items are moved to a new allocation, it
+    /// holds at least `min_cap` items, so the caller's next `reserve` finds room.
+    fn promote_to_type_with_capacity(
+        &mut self,
+        new_tag: ArrayTag,
+        min_cap: usize,
+    ) -> Result<(), IJsonError> {
         if self.is_static() || self.header().type_tag() == new_tag {
             return Ok(());
         }
@@ -829,7 +839,8 @@ impl IArray {
             return Ok(());
         }
 
-        let mut new_array = Self::with_capacity_and_tag(current_len as usize, new_tag)?;
+        let mut new_array =
+            Self::with_capacity_and_tag((current_len as usize).max(min_cap), new_tag)?;
         unsafe {
             let src_hd = self.header();
             let src_tag = src_hd.type_tag();
@@ -1196,13 +1207,27 @@ impl IArray {
             }
         } else {
             let current_tag = self.header().type_tag();
-            if !(current_tag == ArrayTag::Heterogeneous
-                || self.can_push_directly(item, current_tag))
-            {
-                self.promote_to_type(current_tag.promote_with(ArrayTag::from_ivalue(item)))?;
+            if self.retags_on(item, current_tag) {
+                // The promoted copy has capacity == len, so `reserve(1)` below would
+                // reallocate it at once. Allocate what that `reserve` would grow it
+                // to: the same final capacity in one allocation.
+                let len = self.len();
+                let grown = cmp::max(
+                    len.checked_mul(2).ok_or(AllocError)?,
+                    len.checked_add(1).ok_or(AllocError)?.max(4),
+                );
+                self.promote_to_type_with_capacity(
+                    current_tag.promote_with(ArrayTag::from_ivalue(item)),
+                    grown as usize,
+                )?;
             }
         }
         self.reserve(1)
+    }
+
+    /// Whether storing `item` in this non-empty array moves it to another tag.
+    fn retags_on(&self, item: &IValue, current_tag: ArrayTag) -> bool {
+        !(current_tag == ArrayTag::Heterogeneous || self.can_push_directly(item, current_tag))
     }
 
     /// Check if an item can be pushed directly to a typed array without promotion
@@ -1518,8 +1543,18 @@ pub use crate::convert::{TryCollect, TryExtend, TryFromIterator};
 
 impl<U: Into<IValue> + private::Sealed> TryExtend<U> for IArray {
     fn try_extend(&mut self, iter: impl IntoIterator<Item = U>) -> Result<(), IJsonError> {
-        let iter = iter.into_iter();
-        self.reserve(iter.size_hint().0)?;
+        let mut iter = iter.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(());
+        };
+        let first: IValue = first.into();
+        // A first item that retags the array replaces the allocation: reserving in
+        // the old one would be a reallocation thrown away by the push below.
+        let retags = self.len() > 0 && self.retags_on(&first, self.header().type_tag());
+        if !retags {
+            self.reserve(iter.size_hint().0.saturating_add(1))?;
+        }
+        self.push(first)?;
         for v in iter {
             self.push(v)?;
         }
