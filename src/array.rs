@@ -1173,13 +1173,85 @@ impl IArray {
     }
 
     /// Pushes a new item onto the back of the array.
+    #[inline]
     pub fn push(&mut self, item: impl Into<IValue>) -> Result<(), IJsonError> {
         let item = item.into();
+        // An inline integer for an array that already holds values and has room: one tag
+        // dispatch, one range check, one store (`push_inline_int`). Every other state takes
+        // the general path below, which owns tag selection, promotion and growth.
+        if item.is_inline_int() && self.push_inline_int(item.inline_int_bits()) {
+            // An inline integer owns no allocation: nothing to drop.
+            std::mem::forget(item);
+            return Ok(());
+        }
         self.prepare_for_item(&item)?;
         unsafe {
             self.header_mut().push(item);
         }
         Ok(())
+    }
+
+    /// Stores the inline integer `value` at the end of a non-empty array that has room for it
+    /// and whose type holds it exactly: an integer-typed array whose range contains `value`, or
+    /// a heterogeneous array (`raw` is the item's tagged word). Returns `false` and changes
+    /// nothing in every other state (empty or static array, full array, float-typed array,
+    /// value outside the element range), so the caller takes the general path. In the states
+    /// it accepts, `prepare_for_item` would neither retag, promote nor grow, and
+    /// `HeaderMut::push` would store the same value in the same slot.
+    /// Out of line on purpose: `push` is inlined into serde_json's per-element dispatch, which
+    /// must stay as small as it is without this method (EXP-001d).
+    #[inline(never)]
+    fn push_inline_int(&mut self, raw: usize) -> bool {
+        use ArrayTag::*;
+        let value = raw as i64 >> crate::value::TAG_SIZE_BITS;
+        let hd = self.header();
+        let len = hd.len();
+        // len == 0 covers the static empty array (cap 0) and emptied typed arrays, whose tag
+        // follows the item; len == cap needs growth.
+        if len == 0 || len >= hd.cap() {
+            return false;
+        }
+        let tag = hd.type_tag();
+        let index = len as usize;
+        macro_rules! store {
+            ($ty:ty) => {
+                match <$ty>::try_from(value) {
+                    // Safety: not static (cap > len > 0), the tag says the elements are `$ty`,
+                    // and index < cap.
+                    Ok(v) => unsafe {
+                        self.header_mut()
+                            .raw_array_ptr_mut()
+                            .cast::<$ty>()
+                            .add(index)
+                            .write(v)
+                    },
+                    Err(_) => return false,
+                }
+            };
+        }
+        match tag {
+            I8 => store!(i8),
+            U8 => store!(u8),
+            I16 => store!(i16),
+            U16 => store!(u16),
+            I32 => store!(i32),
+            U32 => store!(u32),
+            I64 => store!(i64),
+            U64 => store!(u64),
+            // Safety: as above; an inline integer's tagged word is the whole `IValue`.
+            Heterogeneous => unsafe {
+                self.header_mut()
+                    .raw_array_ptr_mut()
+                    .cast::<usize>()
+                    .add(index)
+                    .write(raw)
+            },
+            F16 | BF16 | F32 | F64 => return false,
+        }
+        // Safety: not static. len < cap <= CAP_MASK == LEN_MASK, so the length field cannot
+        // carry into the capacity field.
+        unsafe { self.header_mut().packed += 1 };
+        true
     }
 
     /// Retags or promotes the array so `item` can be stored in it, then reserves
