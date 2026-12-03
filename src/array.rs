@@ -1176,10 +1176,14 @@ impl IArray {
     #[inline]
     pub fn push(&mut self, item: impl Into<IValue>) -> Result<(), IJsonError> {
         let item = item.into();
-        // An inline integer for an array that already holds values and has room: one tag
-        // dispatch, one range check, one store (`push_inline_int`). Every other state takes
-        // the general path below, which owns tag selection, promotion and growth.
-        if item.is_inline_int() && self.push_inline_int(item.inline_int_bits()) {
+        // An inline integer for an array that already holds values and has room (tested here,
+        // so an empty or full array never makes the call): one tag dispatch, one range check,
+        // one store (`push_inline_int`). Every other state takes the general path below, which
+        // owns tag selection, promotion and growth.
+        if item.is_inline_int()
+            && self.has_room_after_first()
+            && self.push_inline_int(item.inline_int_bits())
+        {
             // An inline integer owns no allocation: nothing to drop.
             std::mem::forget(item);
             return Ok(());
@@ -1191,12 +1195,19 @@ impl IArray {
         Ok(())
     }
 
-    /// Stores the inline integer `value` at the end of a non-empty array that has room for it
-    /// and whose type holds it exactly: an integer-typed array whose range contains `value`, or
-    /// a heterogeneous array (`raw` is the item's tagged word). Returns `false` and changes
-    /// nothing in every other state (empty or static array, full array, float-typed array,
-    /// value outside the element range), so the caller takes the general path. In the states
-    /// it accepts, `prepare_for_item` would neither retag, promote nor grow, and
+    /// 1 <= len < cap, in one unsigned comparison (the static empty array has len = cap = 0).
+    /// Excludes the empty arrays, whose tag follows the item, and the full ones.
+    #[inline(always)]
+    fn has_room_after_first(&self) -> bool {
+        let hd = self.header();
+        hd.len().wrapping_sub(1) < hd.cap().wrapping_sub(1)
+    }
+
+    /// Stores the inline integer `value` at the end of the array if its type holds it exactly:
+    /// an integer-typed array whose range contains `value`, or a heterogeneous array (`raw` is
+    /// the item's tagged word). Returns `false` and changes nothing otherwise (float-typed
+    /// array, value outside the element range). The caller has checked 1 <= len < cap. In the
+    /// states it accepts, `prepare_for_item` would neither retag, promote nor grow, and
     /// `HeaderMut::push` would store the same value in the same slot.
     /// Out of line on purpose: `push` is inlined into serde_json's per-element dispatch, which
     /// must stay as small as it is without this method (EXP-001d).
@@ -1205,14 +1216,8 @@ impl IArray {
         use ArrayTag::*;
         let value = raw as i64 >> crate::value::TAG_SIZE_BITS;
         let hd = self.header();
-        let len = hd.len();
-        // len == 0 covers the static empty array (cap 0) and emptied typed arrays, whose tag
-        // follows the item; len == cap needs growth.
-        if len == 0 || len >= hd.cap() {
-            return false;
-        }
+        let index = hd.len() as usize;
         let tag = hd.type_tag();
-        let index = len as usize;
         macro_rules! store {
             ($ty:ty) => {
                 match <$ty>::try_from(value) {
