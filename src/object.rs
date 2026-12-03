@@ -175,6 +175,17 @@ impl<'a> SplitHeader<'a> {
         self.find_bucket_impl::<true>(key)
     }
 
+    // The item index of `key` in an object without a table (a linear scan of its items). Kept
+    // out of line and used only when `!has_table(cap)`, so callers that test `has_table`
+    // themselves reach the table probe (`find_bucket`) with no extra call frame.
+    #[inline(never)]
+    fn find_in_items(&self, key: &IString) -> Option<u32> {
+        self.items
+            .iter()
+            .position(|kvp| &kvp.key == key)
+            .map(|i| i as u32)
+    }
+
     // Item index stored in an occupied bucket.
     // Safety: the object has a table, and the bucket is in range and occupied.
     #[inline]
@@ -396,11 +407,18 @@ impl<'a> SplitHeaderMut<'a> {
     //
     // Inserts an index into the table, shifting existing elements down until
     // there's an empty slot.
+    #[inline(always)]
     unsafe fn shift(&mut self, vacancy: Vacancy, index: u32) {
         // No-table mode keeps no hash table to insert into.
-        if !has_table(self.cap) {
-            return;
+        if has_table(self.cap) {
+            self.shift_table(vacancy, index);
         }
+    }
+    // The table half of `shift`, kept out of line so that callers inlining `shift` (every
+    // insert) stay small.
+    // Safety: as `shift`, and the object has a table.
+    #[inline(never)]
+    unsafe fn shift_table(&mut self, vacancy: Vacancy, index: u32) {
         let hash_cap = hash_capacity(self.cap);
         let packed = is_packed(self.cap);
         let mut bucket = vacancy.bucket as usize;
@@ -440,8 +458,8 @@ impl<'a> SplitHeaderMut<'a> {
 
         // Remove the entry from the table
         let mask = index_mask(self.cap);
-        let index = (mem::replace(self.table.get_unchecked_mut(bucket as usize), EMPTY_SLOT)
-            & mask) as usize;
+        let index = (mem::replace(self.table.get_unchecked_mut(bucket as usize), EMPTY_SLOT) & mask)
+            as usize;
 
         // Unshift any displaced buckets, so the table is valid again
         self.unshift(bucket);
@@ -1030,7 +1048,21 @@ impl IObject {
         }
         self.reserve(1)?;
         // Safety: cannot be static after reserving space
-        Ok(unsafe { self.header_mut().entry(key) })
+        let hd = unsafe { self.header_mut() };
+        if !has_table(hd.cap()) {
+            // No table: the bucket of an occupied entry is the item index, and a vacant entry
+            // appends with no table slot to fill.
+            return Ok(match hd.split().find_in_items(&key) {
+                Some(bucket) => Entry::Occupied(OccupiedEntry { header: hd, bucket }),
+                None => Entry::Vacant(VacantEntry {
+                    header: hd,
+                    vacancy: Vacancy::NONE,
+                    key,
+                }),
+            });
+        }
+        // Safety: there is capacity for one more entry
+        Ok(unsafe { hd.entry(key) })
     }
     /// Returns a view of an entry within this object, whilst avoiding
     /// cloning the key if the entry is already occupied.
@@ -1050,7 +1082,19 @@ impl IObject {
         }
         self.reserve(1)?;
         // Safety: cannot be static after reserving space
-        Ok(unsafe { self.header_mut().entry_or_clone(key) })
+        let hd = unsafe { self.header_mut() };
+        if !has_table(hd.cap()) {
+            return Ok(match hd.split().find_in_items(key) {
+                Some(bucket) => Entry::Occupied(OccupiedEntry { header: hd, bucket }),
+                None => Entry::Vacant(VacantEntry {
+                    header: hd,
+                    vacancy: Vacancy::NONE,
+                    key: key.clone(),
+                }),
+            });
+        }
+        // Safety: there is capacity for one more entry
+        Ok(unsafe { hd.entry_or_clone(key) })
     }
     /// Returns an iterator over references to the keys in this object.
     pub fn keys(&self) -> impl Iterator<Item = &IString> {
@@ -1363,20 +1407,16 @@ impl ObjectIndex for &IString {
             return None;
         }
         let hd = v.header().split();
-        if let Ok(bucket) = hd.find_bucket(self) {
+        let index = if has_table(hd.cap) {
+            let bucket = hd.find_bucket(self).ok()?;
             // Safety: Bucket index is valid
-            unsafe {
-                let index = if has_table(hd.cap) {
-                    hd.index_at(bucket)
-                } else {
-                    bucket as usize
-                };
-                let item = hd.items.get_unchecked(index);
-                Some((&item.key, &item.value))
-            }
+            unsafe { hd.index_at(bucket) }
         } else {
-            None
-        }
+            hd.find_in_items(self)? as usize
+        };
+        // Safety: the index is in range
+        let item = unsafe { hd.items.get_unchecked(index) };
+        Some((&item.key, &item.value))
     }
 
     fn index_into_mut(self, v: &mut IObject) -> Option<(&IString, &mut IValue)> {
@@ -1385,20 +1425,16 @@ impl ObjectIndex for &IString {
         } else {
             // Safety: not static
             let hd = unsafe { v.header_mut().split_mut() };
-            if let Ok(bucket) = hd.as_ref().find_bucket(self) {
+            let index = if has_table(hd.cap) {
+                let bucket = hd.as_ref().find_bucket(self).ok()?;
                 // Safety: Bucket index is valid
-                unsafe {
-                    let index = if has_table(hd.cap) {
-                        hd.as_ref().index_at(bucket)
-                    } else {
-                        bucket as usize
-                    };
-                    let item = hd.items.get_unchecked_mut(index);
-                    Some((&item.key, &mut item.value))
-                }
+                unsafe { hd.as_ref().index_at(bucket) }
             } else {
-                None
-            }
+                hd.as_ref().find_in_items(self)? as usize
+            };
+            // Safety: the index is in range
+            let item = unsafe { hd.items.get_unchecked_mut(index) };
+            Some((&item.key, &mut item.value))
         }
     }
 
@@ -1413,7 +1449,12 @@ impl ObjectIndex for &IString {
             // Safety: not static
             let mut hd = unsafe { v.header_mut() };
             let mut split = hd.reborrow().split_mut();
-            if let Ok(bucket) = split.as_ref().find_bucket(self) {
+            let found = if has_table(split.cap) {
+                split.as_ref().find_bucket(self).ok()
+            } else {
+                split.as_ref().find_in_items(self)
+            };
+            if let Some(bucket) = found {
                 // Safety: Bucket index is valid
                 unsafe {
                     split.remove_bucket(bucket);
@@ -1995,7 +2036,13 @@ mod tests {
             assert_matches_model(&obj, &model);
             let max_dist = obj.header().split().table.iter().map(|s| s >> DIST_SHIFT);
             assert_eq!(max_dist.filter(|&d| d != 0xFF).max(), Some(254));
-            assert!(obj.header().split().table.iter().filter(|&&s| s != EMPTY_SLOT).any(|&s| s >= SATURATED_SLOT));
+            assert!(obj
+                .header()
+                .split()
+                .table
+                .iter()
+                .filter(|&&s| s != EMPTY_SLOT)
+                .any(|&s| s >= SATURATED_SLOT));
 
             // Hits beyond step 254, and misses that walk the whole cluster.
             for (i, key) in cluster.iter().enumerate() {
