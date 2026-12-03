@@ -388,7 +388,17 @@ pub(super) fn serialize_string<S: serde::Serializer, D: StringDictionary>(
     // The choice is made, and a definition registered, right before the bytes are
     // written, and no borrow is held while they are.
     let choice = encoder.borrow_mut().choose(&string.into());
-    serialize_choice(choice, string.as_str(), serializer)
+    serialize_choice(choice, string_text(string), serializer)
+}
+
+/// `IString::as_str`, kept out of line. `serialize_string` is generic and compiled in the
+/// crate that instantiates the encoder; with `as_str` inlined into it, LLVM there stopped
+/// inlining ciborium's tag and tuple-variant writes (one out-of-line call chain per
+/// definition and reference). Calling `as_str` through this function gives the encoder the
+/// same shape whatever the caller's inlining budget.
+#[inline(never)]
+fn string_text(string: &IString) -> &str {
+    string.as_str()
 }
 
 fn serialize_choice<S: serde::Serializer>(
