@@ -1212,29 +1212,27 @@ impl IArray {
             if !(current_tag == ArrayTag::Heterogeneous
                 || self.can_push_directly(item, current_tag))
             {
-                self.retag_for_item(item, current_tag)?;
+                self.retag_to(current_tag.promote_with(ArrayTag::from_ivalue(item)))?;
             }
         }
         self.reserve(1)
     }
 
-    /// Moves a non-empty array to the tag that can hold `item`. Out of line and
-    /// cold so the common push path keeps its code. The promoted copy is
+    /// Moves a non-empty array to `new_tag` for an item it cannot hold. Out of
+    /// line, like the `promote_to_type` call it replaces, and deliberately not
+    /// `#[cold]`: on aarch64 the cold hint re-lays `prepare_for_item`'s blocks
+    /// and adds a taken branch to the common numeric push. The promoted copy is
     /// allocated at the capacity the following `reserve(1)` would grow it to,
     /// so the retag costs one allocation instead of an allocation and a
     /// reallocation; the final capacity is unchanged.
-    #[cold]
     #[inline(never)]
-    fn retag_for_item(&mut self, item: &IValue, current_tag: ArrayTag) -> Result<(), IJsonError> {
+    fn retag_to(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
         let len = self.len();
         let grown = cmp::max(
             len.checked_mul(2).ok_or(AllocError)?,
             len.checked_add(1).ok_or(AllocError)?.max(4),
         );
-        self.promote_to_type_with_capacity(
-            current_tag.promote_with(ArrayTag::from_ivalue(item)),
-            grown as usize,
-        )
+        self.promote_to_type_with_capacity(new_tag, grown as usize)
     }
 
     /// `reserve(additional)` for `try_extend`, except that a non-empty typed array
@@ -1263,7 +1261,6 @@ impl IArray {
     /// (`can_push_directly` is false for it) into a new allocation, so growing the
     /// old one first would be a reallocation thrown away; numbers keep the old
     /// order (reserve, then push), so the type test stays in one place.
-    #[cold]
     #[inline(never)]
     fn extend_deferred_first(
         &mut self,
