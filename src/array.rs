@@ -49,6 +49,19 @@ pub enum ArrayTag {
     F64 = 12,
 }
 
+/// Per `ArrayTag` (indexed by its value, 16 entries so a 4-bit tag needs no bounds check):
+/// the inclusive range of integers its elements hold exactly, and log2 of the element width.
+/// Float tags (and the unused 13..16) have an empty range, so no integer is accepted.
+/// Heterogeneous accepts every inline integer (it stores the tagged word itself).
+const INT_TAG_MIN: [i64; 16] = [
+    i64::MIN, i8::MIN as i64, 0, i16::MIN as i64, 0, 1, 1, i32::MIN as i64, 0, 1, i64::MIN, 0, 1, 1, 1, 1,
+];
+const INT_TAG_MAX: [i64; 16] = [
+    i64::MAX, i8::MAX as i64, u8::MAX as i64, i16::MAX as i64, u16::MAX as i64, 0, 0,
+    i32::MAX as i64, u32::MAX as i64, 0, i64::MAX, i64::MAX, 0, 0, 0, 0,
+];
+const INT_TAG_WIDTH_LOG2: [u8; 16] = [3, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 0, 0, 0];
+
 impl Default for ArrayTag {
     fn default() -> Self {
         Self::Heterogeneous
@@ -1173,16 +1186,24 @@ impl IArray {
     }
 
     /// Pushes a new item onto the back of the array.
-    #[inline]
+    /// `inline(always)`: with the acceptance test inline, plain `#[inline]` leaves `push` out of
+    /// line (measured: `try_extend` and the parse loop call it), which costs every caller a call.
+    #[inline(always)]
     pub fn push(&mut self, item: impl Into<IValue>) -> Result<(), IJsonError> {
         let item = item.into();
-        // An inline integer for an array that already holds values and has room: one tag
-        // dispatch, one range check, one store (`push_inline_int`). Every other state takes
-        // the general path below, which owns tag selection, promotion and growth.
-        if item.is_inline_int() && self.push_inline_int(item.inline_int_bits()) {
-            // An inline integer owns no allocation: nothing to drop.
-            std::mem::forget(item);
-            return Ok(());
+        // An inline integer for an array that already holds values, has room and whose type
+        // holds it exactly is stored by one out-of-line leaf (`store_inline_int`). The test is
+        // made here, so a refused integer goes straight to the general path below without a
+        // call; that path owns tag selection, promotion and growth.
+        if item.is_inline_int() {
+            let raw = item.inline_int_bits();
+            if self.accepts_inline_int(raw) {
+                // Safety: `accepts_inline_int` holds.
+                unsafe { self.store_inline_int(raw) };
+                // An inline integer owns no allocation: nothing to drop.
+                std::mem::forget(item);
+                return Ok(());
+            }
         }
         self.prepare_for_item(&item)?;
         unsafe {
@@ -1191,67 +1212,49 @@ impl IArray {
         Ok(())
     }
 
-    /// Stores the inline integer `value` at the end of a non-empty array that has room for it
-    /// and whose type holds it exactly: an integer-typed array whose range contains `value`, or
-    /// a heterogeneous array (`raw` is the item's tagged word). Returns `false` and changes
-    /// nothing in every other state (empty or static array, full array, float-typed array,
-    /// value outside the element range), so the caller takes the general path. In the states
-    /// it accepts, `prepare_for_item` would neither retag, promote nor grow, and
-    /// `HeaderMut::push` would store the same value in the same slot.
-    /// Out of line on purpose: `push` is inlined into serde_json's per-element dispatch, which
-    /// must stay as small as it is without this method (EXP-001d).
-    #[inline(never)]
-    fn push_inline_int(&mut self, raw: usize) -> bool {
-        use ArrayTag::*;
+    /// `true` if the inline integer whose tagged word is `raw` can be stored at the end of this
+    /// array without retagging, promotion or growth: 1 <= len < cap (excludes the static empty
+    /// array and emptied typed arrays, whose tag follows the item, and full arrays), and the
+    /// array's type holds the value exactly (an integer tag whose range contains it, or
+    /// heterogeneous; never a float tag).
+    #[inline(always)]
+    fn accepts_inline_int(&self, raw: usize) -> bool {
         let value = raw as i64 >> crate::value::TAG_SIZE_BITS;
-        let hd = self.header();
-        let len = hd.len();
-        // len == 0 covers the static empty array (cap 0) and emptied typed arrays, whose tag
-        // follows the item; len == cap needs growth.
-        if len == 0 || len >= hd.cap() {
-            return false;
+        let packed = self.header().packed;
+        let len = (packed >> Header::LEN_SHIFT) & Header::LEN_MASK;
+        let cap = (packed >> Header::CAP_SHIFT) & Header::CAP_MASK;
+        let t = ((packed >> Header::TAG_SHIFT) & Header::TAG_MASK) as usize;
+        // 1 <= len < cap in one unsigned comparison (the static empty array has len = cap = 0).
+        len.wrapping_sub(1) < cap.wrapping_sub(1) && value >= INT_TAG_MIN[t] && value <= INT_TAG_MAX[t]
+    }
+
+    /// Stores the inline integer whose tagged word is `raw` at the end of the array: the value
+    /// in the element width of an integer tag, or the word itself in a heterogeneous array.
+    /// In the states `accepts_inline_int` admits, `prepare_for_item` would neither retag,
+    /// promote nor grow, and `HeaderMut::push` would store the same value in the same slot.
+    ///
+    /// # Safety
+    /// `self.accepts_inline_int(raw)` must hold.
+    #[inline(never)]
+    unsafe fn store_inline_int(&mut self, raw: usize) {
+        let value = raw as i64 >> crate::value::TAG_SIZE_BITS;
+        let packed = self.header().packed;
+        let index = ((packed >> Header::LEN_SHIFT) & Header::LEN_MASK) as usize;
+        let t = ((packed >> Header::TAG_SHIFT) & Header::TAG_MASK) as usize;
+        // Heterogeneous arrays hold `IValue`s: an inline integer's tagged word is the whole value.
+        let word = if t == ArrayTag::Heterogeneous as usize { raw as u64 } else { value as u64 };
+        // Safety: not static (cap > len > 0), index < cap, the tag's elements are
+        // 1 << INT_TAG_WIDTH_LOG2[t] bytes wide and hold `value` exactly (little or big endian:
+        // the casts truncate the value, not its bytes).
+        let p = self.header_mut().raw_array_ptr_mut();
+        match INT_TAG_WIDTH_LOG2[t] {
+            0 => p.add(index).write(word as u8),
+            1 => p.cast::<u16>().add(index).write(word as u16),
+            2 => p.cast::<u32>().add(index).write(word as u32),
+            _ => p.cast::<u64>().add(index).write(word),
         }
-        let tag = hd.type_tag();
-        let index = len as usize;
-        macro_rules! store {
-            ($ty:ty) => {
-                match <$ty>::try_from(value) {
-                    // Safety: not static (cap > len > 0), the tag says the elements are `$ty`,
-                    // and index < cap.
-                    Ok(v) => unsafe {
-                        self.header_mut()
-                            .raw_array_ptr_mut()
-                            .cast::<$ty>()
-                            .add(index)
-                            .write(v)
-                    },
-                    Err(_) => return false,
-                }
-            };
-        }
-        match tag {
-            I8 => store!(i8),
-            U8 => store!(u8),
-            I16 => store!(i16),
-            U16 => store!(u16),
-            I32 => store!(i32),
-            U32 => store!(u32),
-            I64 => store!(i64),
-            U64 => store!(u64),
-            // Safety: as above; an inline integer's tagged word is the whole `IValue`.
-            Heterogeneous => unsafe {
-                self.header_mut()
-                    .raw_array_ptr_mut()
-                    .cast::<usize>()
-                    .add(index)
-                    .write(raw)
-            },
-            F16 | BF16 | F32 | F64 => return false,
-        }
-        // Safety: not static. len < cap <= CAP_MASK == LEN_MASK, so the length field cannot
-        // carry into the capacity field.
-        unsafe { self.header_mut().packed += 1 };
-        true
+        // len < cap <= CAP_MASK == LEN_MASK, so the length field cannot carry into the capacity.
+        self.header_mut().packed += 1;
     }
 
     /// Retags or promotes the array so `item` can be stored in it, then reserves
