@@ -407,6 +407,70 @@ fn load_le(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(word)
 }
 
+/// `true` if no byte of `bytes` needs escaping in JSON text: the escape-free bit of a string whose
+/// bytes no parser has vouched for (escape-decoded text, CBOR, an appended tail). The decision
+/// needs no position, so where [`find_escape`] tests every 8-byte word, this tests a flag ORed
+/// over 32 bytes (NEON on aarch64), so a dirty string still stops at its first dirty block.
+#[inline]
+pub(crate) fn is_escape_free(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if bytes.len() >= 16 {
+            // SAFETY: NEON is part of the aarch64 baseline; every load reads 16 bytes inside
+            // `bytes` (the last one ends at `bytes.len()`, overlapping bytes already tested).
+            return unsafe { neon::escape_free_16_or_more(bytes) };
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if bytes.len() >= 16 {
+            let mut acc = 0u8;
+            for &b in bytes {
+                acc |= u8::from(needs_escape(b));
+            }
+            return acc == 0;
+        }
+    }
+    find_escape(bytes, 0).is_none()
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn flags(v: uint8x16_t) -> uint8x16_t {
+        let quote = vceqq_u8(v, vdupq_n_u8(b'"'));
+        let backslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
+        let control = vcltq_u8(v, vdupq_n_u8(0x20));
+        vorrq_u8(vorrq_u8(quote, backslash), control)
+    }
+
+    /// `bytes.len() >= 16`.
+    #[inline]
+    pub(super) unsafe fn escape_free_16_or_more(bytes: &[u8]) -> bool {
+        let n = bytes.len();
+        let p = bytes.as_ptr();
+        let mut i = 0;
+        while i + 32 <= n {
+            let a = flags(vld1q_u8(p.add(i)));
+            let b = flags(vld1q_u8(p.add(i + 16)));
+            if vmaxvq_u8(vorrq_u8(a, b)) != 0 {
+                return false;
+            }
+            i += 32;
+        }
+        let mut m = vdupq_n_u8(0);
+        if i + 16 <= n {
+            m = flags(vld1q_u8(p.add(i)));
+        }
+        if i < n {
+            m = vorrq_u8(m, flags(vld1q_u8(p.add(n - 16))));
+        }
+        vmaxvq_u8(m) == 0
+    }
+}
+
 /// Index of the first byte at or after `from` that needs escaping.
 #[inline]
 pub(crate) fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
@@ -631,6 +695,29 @@ mod escape_bit_sources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_escape_free_matches_bytewise_test() {
+        // Every length up to three 32-byte blocks plus a tail, a dirty byte at every position
+        // (each of the three classes and the boundaries 0x1f/0x20), and the clean case.
+        for len in 0..=100usize {
+            let clean = vec![b'a'; len];
+            assert!(is_escape_free(&clean), "len {len}");
+            let high = vec![0xC3u8; len];
+            assert!(is_escape_free(&high), "len {len} high bytes");
+            for pos in 0..len {
+                for b in [0u8, 0x1f, b'"', b'\\', 0x20, 0x7f, 0x80, 0xff] {
+                    let mut v = clean.clone();
+                    v[pos] = b;
+                    assert_eq!(
+                        is_escape_free(&v),
+                        !needs_escape(b),
+                        "len {len} pos {pos} byte {b:#x}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn escape_mask_matches_bytewise_test() {
