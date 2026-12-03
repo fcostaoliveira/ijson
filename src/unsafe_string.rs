@@ -392,7 +392,6 @@ impl IString {
 
     /// Obtains a `&str` from this `IString`. This is a cheap operation.
     #[must_use]
-    #[inline]
     pub fn as_str(&self) -> &str {
         if self.is_inline() {
             unsafe { self.extract_inline_str() }

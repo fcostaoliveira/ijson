@@ -921,7 +921,6 @@ impl IArray {
 
     /// Borrows a slice of the array contents
     #[must_use]
-    #[inline]
     pub fn as_slice(&self) -> ArraySliceRef<'_> {
         self.header().items_slice()
     }

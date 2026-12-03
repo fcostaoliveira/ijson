@@ -320,7 +320,6 @@ impl IValue {
 
     /// Destructures a reference to this value into an enum which can be `match`ed on.
     #[must_use]
-    #[inline]
     pub fn destructure_ref(&self) -> DestructuredRef<'_> {
         use ValueType::*;
         // Safety: we check the type
