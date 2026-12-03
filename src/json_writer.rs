@@ -24,7 +24,7 @@ use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
 
 use crate::array::ArraySliceRef;
 use crate::ser::find_shortest_roundtrip_f64;
-use crate::{DestructuredRef, IArray, INumber, IObject, IValue};
+use crate::{DestructuredRef, IArray, INumber, IObject, IString, IValue};
 
 /// Writes `value` as JSON text to `writer`, with the tokens laid out by
 /// `formatter`.
@@ -111,7 +111,7 @@ where
         DestructuredRef::Null => f.write_null(w),
         DestructuredRef::Bool(b) => f.write_bool(w, b),
         DestructuredRef::Number(n) => write_number(w, f, n),
-        DestructuredRef::String(s) => write_str(w, f, s.as_str()),
+        DestructuredRef::String(s) => write_istr(w, f, s),
         DestructuredRef::Array(a) => write_array(w, f, a),
         DestructuredRef::Object(o) => write_object(w, f, o),
     }
@@ -240,7 +240,7 @@ where
     let mut first = true;
     for (k, v) in o {
         f.begin_object_key(w, first)?;
-        write_str(w, f, k.as_str())?;
+        write_istr(w, f, k)?;
         f.end_object_key(w)?;
         f.begin_object_value(w)?;
         write_value(w, f, v)?;
@@ -248,6 +248,27 @@ where
         first = false;
     }
     f.end_object(w)
+}
+
+/// [`write_str`] for an [`IString`]: a heap string interned as escape-free (see
+/// `unsafe_string::ESCAPE_FREE`), or an inline string whose word tests clean, is written as one
+/// fragment without scanning its bytes; the same single `write_string_fragment` call the scan
+/// makes for a clean string. Every other string is scanned.
+#[inline]
+fn write_istr<W, F>(w: &mut W, f: &mut F, s: &IString) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+    F: ?Sized + Formatter,
+{
+    let (s, escape_free) = s.as_str_escape_free();
+    if escape_free {
+        // Only non-empty strings are reported escape-free, so the fragment is never empty.
+        f.begin_string(w)?;
+        f.write_string_fragment(w, s)?;
+        f.end_string(w)
+    } else {
+        write_str(w, f, s)
+    }
 }
 
 /// serde_json's `format_escaped_str`.
@@ -372,7 +393,7 @@ const HIGHS: u64 = 0x8080_8080_8080_8080;
 /// `"` and `\\` are below 0x80, so XOR with them leaves each lane's high bit as
 /// it is in `x`.
 #[inline(always)]
-fn escape_mask(x: u64) -> u64 {
+pub(crate) fn escape_mask(x: u64) -> u64 {
     let control = x.wrapping_sub(ONES * 0x20);
     let quote = (x ^ (ONES * u64::from(b'"'))).wrapping_sub(ONES);
     let backslash = (x ^ (ONES * u64::from(b'\\'))).wrapping_sub(ONES);
@@ -388,7 +409,7 @@ fn load_le(bytes: &[u8], at: usize) -> u64 {
 
 /// Index of the first byte at or after `from` that needs escaping.
 #[inline]
-fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
     let len = bytes.len();
     let mut i = from;
     if len - i < 8 {
@@ -420,6 +441,194 @@ fn find_escape(bytes: &[u8], from: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+mod escape_bit_sources {
+    //! EXP-043d: where the escape-free bit of a heap string comes from. Each test uses strings
+    //! no other test interns, so the first constructor of each string is the one under test.
+    use super::*;
+    use crate::IValueDeserSeed;
+    use serde::Deserialize;
+
+    fn bit(v: &IValue) -> bool {
+        v.as_string().unwrap().as_str_escape_free().1
+    }
+
+    fn parse_json_text(text: &str) -> IValue {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let v = IValueDeserSeed::new(None)
+            .deserialize_json_compact_objects(&mut de)
+            .unwrap();
+        de.end().unwrap();
+        v
+    }
+
+    fn assert_writes_like_serde(v: &IValue) {
+        assert_eq!(to_string(v), serde_json::to_string(v).unwrap());
+    }
+
+    #[test]
+    fn the_json_text_parser_marks_borrowed_strings_without_a_scan() {
+        // (JSON source of the string, marked?)
+        let cases: &[(&str, bool)] = &[
+            (r#""043d parser: a plain borrowed string""#, true),
+            (r#""043d parser: unicode é escape decodes clean""#, true),
+            (r#""043d parser: solidus \/ escape decodes clean""#, true),
+            (
+                "\"043d parser: raw unicode \u{e9}\u{4e2d}\u{1f600} \u{2028}\u{2029} \u{7f}\"",
+                true,
+            ),
+            (r#""043d parser: escaped \"quote\" stays unmarked""#, false),
+            (
+                r#""043d parser: escaped \\ backslash stays unmarked""#,
+                false,
+            ),
+            (r#""043d parser: escaped \n newline stays unmarked""#, false),
+            (
+                r#""043d parser: escaped \u001f control stays unmarked""#,
+                false,
+            ),
+            (r#""043d parser: escaped \u0000 nul stays unmarked""#, false),
+        ];
+        for &(src, marked) in cases {
+            let v = parse_json_text(src);
+            assert_eq!(bit(&v), marked, "{src}");
+            assert_writes_like_serde(&v);
+            // As an object key and a nested value too.
+            let doc = format!(r#"{{{src}: [{src}, {{"k": {src}}}]}}"#);
+            let v2 = parse_json_text(&doc);
+            let (k, _) = v2.as_object().unwrap().iter().next().unwrap();
+            assert_eq!(k.as_str_escape_free().1, marked, "{src} as a key");
+            assert_writes_like_serde(&v2);
+        }
+    }
+
+    #[test]
+    fn serde_json_rejects_raw_control_characters_in_strings() {
+        // The parser's "borrowed means clean" rests on this: a raw byte below 0x20 inside a
+        // string is an error, so it can never reach `visit_borrowed_str`.
+        for b in 0u8..0x20 {
+            let text = format!("\"043d raw control {}x\"", b as char);
+            let mut de = serde_json::Deserializer::from_str(&text);
+            assert!(
+                IValueDeserSeed::new(None)
+                    .deserialize_json_compact_objects(&mut de)
+                    .is_err(),
+                "byte {b:#x}"
+            );
+            let mut de = serde_json::Deserializer::from_slice(text.as_bytes());
+            assert!(IValueDeserSeed::new(None)
+                .deserialize_json_compact_objects(&mut de)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn other_deserializers_never_mark_borrowed_strings() {
+        // ijson's own `&IValue` deserializer hands every string over borrowed, clean or not.
+        for text in [
+            "043d generic: a clean string of some length",
+            "043d generic: \"quoted\" string of some length",
+            "043d generic: control \u{1} string of some length",
+        ] {
+            let src = IValue::from(text);
+            let copy = IValue::deserialize(&src).unwrap();
+            assert!(!bit(&copy), "{text:?}");
+            assert_writes_like_serde(&copy);
+            // serde_json reached through the generic entry points: also unmarked.
+            drop((src, copy));
+            let json = serde_json::to_string(text).unwrap();
+            let v: IValue = serde_json::from_str(&json).unwrap();
+            assert!(!bit(&v), "{text:?}");
+            drop(v);
+            let mut de = serde_json::Deserializer::from_str(&json);
+            let v = IValueDeserSeed::new(None)
+                .deserialize_compact_objects(&mut de)
+                .unwrap();
+            assert!(!bit(&v), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn concat_scans_only_the_appended_part() {
+        let head = parse_json_text(r#""043d concat: a marked head string""#);
+        let head = head.as_string().unwrap();
+        assert!(head.as_str_escape_free().1);
+        let clean = head.concat(" and a clean tail");
+        assert_eq!(
+            clean.as_str(),
+            "043d concat: a marked head string and a clean tail"
+        );
+        assert!(clean.as_str_escape_free().1);
+        for dirty in ["\"", "\\", "\n", "\u{1f}", "tail with a \" quote"] {
+            let r = head.concat(dirty);
+            assert!(!r.as_str_escape_free().1, "{dirty:?}");
+            assert_writes_like_serde(&IValue::from(r));
+        }
+        // An unmarked head ("not known") gives an unmarked result.
+        let unknown = IString::intern("043d concat: an unmarked head string");
+        assert!(!unknown.concat(" clean tail").as_str_escape_free().1);
+        // A clean inline head (tested in its word; the default build only, `thread_safe` has no
+        // inline strings and `intern` leaves its heap string unmarked) and an empty head.
+        let short = IString::intern("short");
+        assert_eq!(
+            short
+                .concat(" grows past the inline limit 043d")
+                .as_str_escape_free()
+                .1,
+            cfg!(not(feature = "thread_safe"))
+        );
+        assert!(
+            IString::new()
+                .concat("043d concat: from the empty string")
+                .as_str_escape_free()
+                .1
+        );
+        // Short results stay short; empty stays empty.
+        assert_eq!(IString::intern("ab").concat("cd").as_str(), "abcd");
+        assert!(IString::new().concat("").is_empty());
+    }
+
+    #[test]
+    fn cbor_decoding_scans_new_strings() {
+        let doc = r#"{"043d cbor clean key": "043d cbor: a clean value string",
+                      "043d cbor \"dirty\" key": "043d cbor: a value with a \t tab"}"#;
+        // Build with unmarked strings, encode, drop them, decode: the decoder makes them anew.
+        let v: IValue = serde_json::from_str(doc).unwrap();
+        let bytes = crate::encode(&v);
+        drop(v);
+        let d = crate::decode(&bytes).unwrap();
+        for (k, val) in d.as_object().unwrap() {
+            let clean = !k.as_str().bytes().any(needs_escape);
+            assert_eq!(k.as_str_escape_free().1, clean, "{k:?}");
+            let s = val.as_string().unwrap();
+            let clean = !s.as_str().bytes().any(needs_escape);
+            assert_eq!(s.as_str_escape_free().1, clean, "{s:?}");
+        }
+        assert_writes_like_serde(&d);
+    }
+
+    #[test]
+    fn json_text_parse_writes_like_serde_on_every_byte() {
+        // Every byte below 0x80, raw where JSON allows it and escaped otherwise, at every offset
+        // of strings around the 8-byte word, parsed from JSON text into marked/unmarked strings.
+        for len in 8..26usize {
+            for at in 1..len {
+                for b in 0u8..0x80 {
+                    let mut s = vec![b'y'; len];
+                    s[0] = b'4'; // keeps these strings apart from other tests'
+                    s[at] = b;
+                    let s = String::from_utf8(s).unwrap();
+                    let src = serde_json::to_string(&s).unwrap();
+                    let v = parse_json_text(&src);
+                    assert_eq!(v.as_string().unwrap().as_str(), s);
+                    assert_eq!(bit(&v), !s.bytes().any(needs_escape) && !src.contains('\\'));
+                    assert_writes_like_serde(&v);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -441,6 +650,25 @@ mod tests {
                     assert_eq!(got, expected, "byte {b:#x} lane {lane} fill {fill:#x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn escape_free_strings_are_written_unscanned_and_unchanged() {
+        // Both string implementations (default and `thread_safe`): the bit follows the bytes,
+        // and the output is serde_json's either way.
+        for text in [
+            "a clean string longer than seven bytes",
+            "needs \"escaping\" here",
+            "tab\there and more",
+            "unicode \u{e9}\u{4e2d}\u{1f600} clean",
+            "\u{1f}control first",
+        ] {
+            let s = IString::intern_scanned(text);
+            let clean = !text.bytes().any(needs_escape);
+            assert_eq!(s.as_str_escape_free(), (text, clean), "{text:?}");
+            let v: IValue = s.into();
+            assert_eq!(to_string(&v), serde_json::to_string(text).unwrap());
         }
     }
 

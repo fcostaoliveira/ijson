@@ -23,15 +23,33 @@ use crate::{
 #[repr(align(8))]
 struct Header {
     rc: AtomicUsize,
-    // We use 48 bits for the length and 16 bits for the shard index.
+    // We use 47 bits for the length, 1 bit for `ESCAPE_FREE` (the top bit of `len_upper`) and
+    // 16 bits for the shard index.
     len_lower: u32,
     len_upper: u16,
     shard_index: u16,
 }
 
+/// Set in `Header::len_upper` when no byte of the string is known to need escaping in JSON text
+/// (`"`, `\` or a byte below 0x20). Set only from evidence about these exact bytes; clear means
+/// "not known" and the JSON writer scans the string. Sources as in the default build's
+/// `unsafe_string.rs`: [`IString::intern`] leaves it clear, the JSON parser sets it for strings
+/// serde_json borrowed from the input, [`IString::concat`] derives it, CBOR decoding scans.
+const ESCAPE_FREE: u16 = 1 << 15;
+
+/// How [`IString::alloc`] sets `ESCAPE_FREE` on a new heap string.
+const BIT_UNKNOWN: u8 = 0;
+/// The caller knows the bytes need no escaping.
+const BIT_CLEAN: u8 = 1;
+/// Scan the bytes (only when the string is new to the cache).
+const BIT_SCAN: u8 = 2;
+
 trait HeaderRef<'a>: ThinRefExt<'a, Header> {
     fn len(&self) -> usize {
-        (u64::from(self.len_lower) | (u64::from(self.len_upper) << 32)) as usize
+        (u64::from(self.len_lower) | (u64::from(self.len_upper & !ESCAPE_FREE) << 32)) as usize
+    }
+    fn escape_free(&self) -> bool {
+        self.len_upper & ESCAPE_FREE != 0
     }
     fn shard_index(&self) -> usize {
         self.shard_index as usize
@@ -162,14 +180,23 @@ impl IString {
             .pad_to_align())
     }
 
-    fn alloc(s: &str, shard_index: usize) -> *mut Header {
-        assert!((s.len() as u64) < (1 << 48));
+    fn alloc<const BIT: u8>(s: &str, shard_index: usize) -> *mut Header {
+        assert!((s.len() as u64) < (1 << 47));
         assert!(shard_index < (1 << 16));
+        let escape_free = match BIT {
+            BIT_CLEAN => {
+                debug_assert!(crate::json_writer::find_escape(s.as_bytes(), 0).is_none());
+                true
+            }
+            BIT_SCAN => crate::json_writer::find_escape(s.as_bytes(), 0).is_none(),
+            _ => false,
+        };
         unsafe {
             let ptr = alloc(Self::layout(s.len()).unwrap()).cast::<Header>();
             ptr.write(Header {
                 len_lower: s.len() as u32,
-                len_upper: ((s.len() as u64) >> 32) as u16,
+                len_upper: ((s.len() as u64) >> 32) as u16
+                    | if escape_free { ESCAPE_FREE } else { 0 },
                 shard_index: shard_index as u16,
                 rc: AtomicUsize::new(0),
             });
@@ -188,8 +215,43 @@ impl IString {
     }
 
     /// Converts a `&str` to an `IString` by interning it in the global string cache.
+    ///
+    /// A new heap string is not marked escape-free (the bytes are not scanned): the JSON writer
+    /// scans it when it is written.
     #[must_use]
     pub fn intern(s: &str) -> Self {
+        Self::intern_bit::<BIT_UNKNOWN>(s)
+    }
+
+    /// [`IString::intern`] for bytes the caller knows need no escaping in JSON text: a new heap
+    /// string is marked escape-free without a scan.
+    #[inline]
+    pub(crate) fn intern_escape_free(s: &str) -> Self {
+        Self::intern_bit::<BIT_CLEAN>(s)
+    }
+
+    /// [`IString::intern`] that scans the bytes of a string new to the cache (CBOR decoding).
+    #[inline]
+    pub(crate) fn intern_scanned(s: &str) -> Self {
+        Self::intern_bit::<BIT_SCAN>(s)
+    }
+
+    /// Interns this string followed by `tail` (`JSON.STRAPPEND`). The result is marked escape-free
+    /// when this string is known to be and `tail` is clean, so only `tail` is scanned.
+    #[must_use]
+    pub fn concat(&self, tail: &str) -> Self {
+        let (head, head_clean) = self.as_str_escape_free();
+        let joined = [head, tail].concat();
+        if (head_clean || head.is_empty())
+            && crate::json_writer::find_escape(tail.as_bytes(), 0).is_none()
+        {
+            Self::intern_escape_free(&joined)
+        } else {
+            Self::intern(&joined)
+        }
+    }
+
+    fn intern_bit<const BIT: u8>(s: &str) -> Self {
         if s.is_empty() {
             return Self::new();
         }
@@ -204,7 +266,7 @@ impl IString {
         } else {
             let k = unsafe {
                 WeakIString {
-                    ptr: NonNull::new_unchecked(Self::alloc(s, shard_index)),
+                    ptr: NonNull::new_unchecked(Self::alloc::<BIT>(s, shard_index)),
                 }
             };
             let res = k.upgrade();
@@ -233,6 +295,15 @@ impl IString {
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.header().str()
+    }
+
+    /// This string, and `true` if it is known to hold no byte that needs escaping in JSON text
+    /// (set at interning). `false` means "not known": the empty string, and strings that do
+    /// contain such a byte.
+    #[inline]
+    pub(crate) fn as_str_escape_free(&self) -> (&str, bool) {
+        let hd = self.header();
+        (hd.str(), hd.escape_free())
     }
 
     /// Obtains a byte slice from this `IString`. This is a cheap operation.
