@@ -1,6 +1,5 @@
 use std::convert::TryFrom;
 use std::fmt::{self, Formatter};
-use std::marker::PhantomData;
 
 use serde::de::{
     DeserializeSeed, EnumAccess, Error as SError, Expected, IntoDeserializer, MapAccess, SeqAccess,
@@ -46,7 +45,30 @@ impl IValueDeserSeed {
         D: Deserializer<'de>,
     {
         let mut buffers = Vec::new();
-        deserializer.deserialize_any(ValueVisitor {
+        deserializer.deserialize_any(ValueVisitor::<false> {
+            fpha_config: self.fpha_config,
+            buffers: Some(&mut buffers),
+        })
+    }
+
+    /// [`Self::deserialize_compact_objects`] for JSON text read by serde_json (`JSON.SET`).
+    ///
+    /// Same result, and in addition every new heap string that serde_json hands over borrowed
+    /// from the input is marked escape-free without being scanned, so the JSON writer later
+    /// copies it as one fragment. serde_json borrows a string only when its source has no escape
+    /// sequence (a `\\` makes it decode into a scratch buffer) and it rejects raw control
+    /// characters in strings, and the closing `"` ends the string: so a borrowed string has no
+    /// byte the writer would escape. Strings that had escape sequences are interned unmarked.
+    /// `serde_json::de::Read` is sealed: `R` is one of serde_json's own readers.
+    pub fn deserialize_json_compact_objects<'de, R>(
+        self,
+        deserializer: &mut serde_json::Deserializer<R>,
+    ) -> Result<IValue, serde_json::Error>
+    where
+        R: serde_json::de::Read<'de>,
+    {
+        let mut buffers = Vec::new();
+        deserializer.deserialize_any(ValueVisitor::<true> {
             fpha_config: self.fpha_config,
             buffers: Some(&mut buffers),
         })
@@ -99,7 +121,7 @@ impl<'de> Deserialize<'de> for IString {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_str(StringVisitor)
+        deserializer.deserialize_str(StringVisitor::<false>)
     }
 }
 
@@ -108,7 +130,7 @@ impl<'de> Deserialize<'de> for IArray {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_seq(ArrayVisitor {
+        deserializer.deserialize_seq(ArrayVisitor::<false> {
             fpha_config: None,
             buffers: None,
         })
@@ -120,14 +142,18 @@ impl<'de> Deserialize<'de> for IObject {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_map(ObjectVisitor {
+        deserializer.deserialize_map(ObjectVisitor::<false> {
             fpha_config: None,
             buffers: None,
         })
     }
 }
 
-struct ValueVisitor<'a> {
+// `JSON_TEXT`: the deserializer is serde_json reading JSON text, so a borrowed string has no
+// byte that needs escaping (see `IValueDeserSeed::deserialize_json_compact_objects`). Only then
+// does `visit_borrowed_str` mark strings escape-free. A const parameter, so the `false`
+// instantiation is the code the generic entry points always had.
+struct ValueVisitor<'a, const JSON_TEXT: bool> {
     fpha_config: Option<FPHAConfig>,
     // Pool of drained maps that retain capacity for reuse while parsing objects.
     // Maps are popped when needed and returned after use; indices do not identify
@@ -135,17 +161,41 @@ struct ValueVisitor<'a> {
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
 }
 
-impl ValueVisitor<'_> {
+impl ValueVisitor<'_, false> {
     fn new(fpha_config: Option<FPHAConfig>) -> Self {
-        ValueVisitor {
+        ValueVisitor::<false> {
             fpha_config,
             buffers: None,
         }
     }
 }
 
+/// Interns a string the deserializer handed over borrowed from its input; marked escape-free
+/// without a scan only for serde_json reading JSON text (`JSON_TEXT`).
+#[inline]
+fn intern_borrowed(value: &str, json_text: bool) -> IString {
+    if json_text {
+        IString::intern_escape_free(value)
+    } else {
+        IString::intern(value)
+    }
+}
+
+/// Interns a string the deserializer decoded into its own buffer. For serde_json reading JSON
+/// text that means the source had an escape sequence (`\\n`, `\\"`, but also `\\/` or
+/// `\\u00e9`, which decode to bytes that need no escaping): such a string, when it is new to the
+/// cache, is scanned once while it is still hot in serde_json's scratch buffer.
+#[inline]
+fn intern_decoded(value: &str, json_text: bool) -> IString {
+    if json_text {
+        IString::intern_scanned(value)
+    } else {
+        IString::intern(value)
+    }
+}
+
 // Nested visitors share the pool of reusable object buffers.
-impl<'de> DeserializeSeed<'de> for ValueVisitor<'_> {
+impl<'de, const JSON_TEXT: bool> DeserializeSeed<'de> for ValueVisitor<'_, JSON_TEXT> {
     type Value = IValue;
 
     fn deserialize<D>(self, deserializer: D) -> Result<IValue, D::Error>
@@ -156,7 +206,7 @@ impl<'de> DeserializeSeed<'de> for ValueVisitor<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ValueVisitor<'_> {
+impl<'de, const JSON_TEXT: bool> Visitor<'de> for ValueVisitor<'_, JSON_TEXT> {
     type Value = IValue;
 
     fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
@@ -184,8 +234,13 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     }
 
     #[inline]
+    fn visit_borrowed_str<E: SError>(self, value: &'de str) -> Result<IValue, E> {
+        Ok(intern_borrowed(value, JSON_TEXT).into())
+    }
+
+    #[inline]
     fn visit_str<E: SError>(self, value: &str) -> Result<IValue, E> {
-        Ok(value.into())
+        Ok(intern_decoded(value, JSON_TEXT).into())
     }
 
     #[inline]
@@ -216,7 +271,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     where
         V: SeqAccess<'de>,
     {
-        ArrayVisitor {
+        ArrayVisitor::<JSON_TEXT> {
             fpha_config: self.fpha_config,
             buffers: self.buffers,
         }
@@ -228,7 +283,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     where
         V: MapAccess<'de>,
     {
-        ObjectVisitor {
+        ObjectVisitor::<JSON_TEXT> {
             fpha_config: self.fpha_config,
             buffers: self.buffers,
         }
@@ -262,9 +317,22 @@ impl<'de> Visitor<'de> for NumberVisitor {
     }
 }
 
-struct StringVisitor;
+struct StringVisitor<const JSON_TEXT: bool>;
 
-impl<'de> Visitor<'de> for StringVisitor {
+// Object keys: `JSON_TEXT` as in `ValueVisitor`.
+impl<'de, const JSON_TEXT: bool> DeserializeSeed<'de> for StringVisitor<JSON_TEXT> {
+    type Value = IString;
+
+    #[inline]
+    fn deserialize<D>(self, deserializer: D) -> Result<IString, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, const JSON_TEXT: bool> Visitor<'de> for StringVisitor<JSON_TEXT> {
     type Value = IString;
 
     fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
@@ -272,8 +340,13 @@ impl<'de> Visitor<'de> for StringVisitor {
     }
 
     #[inline]
+    fn visit_borrowed_str<E: SError>(self, value: &'de str) -> Result<IString, E> {
+        Ok(intern_borrowed(value, JSON_TEXT))
+    }
+
+    #[inline]
     fn visit_str<E: SError>(self, value: &str) -> Result<IString, E> {
-        Ok(value.into())
+        Ok(intern_decoded(value, JSON_TEXT))
     }
 
     #[inline]
@@ -301,12 +374,12 @@ impl<'de> Visitor<'de> for StringVisitor {
     }
 }
 
-struct ArrayVisitor<'a> {
+struct ArrayVisitor<'a, const JSON_TEXT: bool> {
     fpha_config: Option<FPHAConfig>,
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
 }
 
-impl<'de> Visitor<'de> for ArrayVisitor<'_> {
+impl<'de, const JSON_TEXT: bool> Visitor<'de> for ArrayVisitor<'_, JSON_TEXT> {
     type Value = IArray;
 
     fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
@@ -320,7 +393,7 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
     {
         let mut arr = IArray::with_capacity(visitor.size_hint().unwrap_or(0))
             .map_err(|_| SError::custom("Failed to allocate array"))?;
-        while let Some(v) = visitor.next_element_seed(ValueVisitor {
+        while let Some(v) = visitor.next_element_seed(ValueVisitor::<JSON_TEXT> {
             fpha_config: self.fpha_config,
             buffers: self.buffers.as_deref_mut(),
         })? {
@@ -334,12 +407,12 @@ impl<'de> Visitor<'de> for ArrayVisitor<'_> {
     }
 }
 
-struct ObjectVisitor<'a> {
+struct ObjectVisitor<'a, const JSON_TEXT: bool> {
     fpha_config: Option<FPHAConfig>,
     buffers: Option<&'a mut Vec<ObjectBuffer>>,
 }
 
-impl<'de> Visitor<'de> for ObjectVisitor<'_> {
+impl<'de, const JSON_TEXT: bool> Visitor<'de> for ObjectVisitor<'_, JSON_TEXT> {
     type Value = IObject;
 
     fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
@@ -357,8 +430,8 @@ impl<'de> Visitor<'de> for ObjectVisitor<'_> {
             let mut indexed_entries: Option<ObjectBuffer> = None;
             // Nested values reuse the same pool, but each active object owns its entries.
             while let Some((key, value)) = map_access.next_entry_seed(
-                PhantomData::<IString>,
-                ValueVisitor {
+                StringVisitor::<JSON_TEXT>,
+                ValueVisitor::<JSON_TEXT> {
                     fpha_config: self.fpha_config,
                     buffers: Some(&mut *buffer_pool),
                 },
@@ -413,8 +486,8 @@ impl<'de> Visitor<'de> for ObjectVisitor<'_> {
         let mut object = IObject::with_capacity(map_access.size_hint().unwrap_or(0))
             .map_err(|_| SError::custom("Failed to allocate object"))?;
         while let Some((key, value)) = map_access.next_entry_seed(
-            PhantomData::<IString>,
-            ValueVisitor {
+            StringVisitor::<JSON_TEXT>,
+            ValueVisitor::<JSON_TEXT> {
                 fpha_config: self.fpha_config,
                 buffers: None,
             },
