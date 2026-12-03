@@ -147,9 +147,18 @@ fn compact_scalar(out: &mut Vec<u8>, value: DestructuredRef<'_>) {
             Ok(())
         }
         // Strings and containers are written by the callers.
-        DestructuredRef::String(s) => write_str(out, &mut CompactFormatter, s.as_str()),
-        DestructuredRef::Array(a) => write_array(out, &mut CompactFormatter, a),
-        DestructuredRef::Object(o) => write_object(out, &mut CompactFormatter, o),
+        DestructuredRef::String(s) => {
+            compact_generic(out, s.as_ref());
+            Ok(())
+        }
+        DestructuredRef::Array(a) => {
+            compact_generic(out, a.as_ref());
+            Ok(())
+        }
+        DestructuredRef::Object(o) => {
+            compact_generic(out, o.as_ref());
+            Ok(())
+        }
     }
     .expect("writing to a Vec cannot fail");
 }
@@ -159,9 +168,22 @@ fn compact_number(out: &mut Vec<u8>, n: &INumber) {
     write_number(out, &mut CompactFormatter, n).expect("writing to a Vec cannot fail");
 }
 
+/// Typed arrays: the generic writer, through the same `write_value` instance
+/// `to_writer` would use for a `Vec<u8>`.
 #[inline(never)]
 fn compact_other_array(out: &mut Vec<u8>, a: &IArray) {
-    write_array(out, &mut CompactFormatter, a).expect("writing to a Vec cannot fail");
+    compact_generic(out, a.as_ref());
+}
+
+/// The generic compact writer's only entry from the fused walk. Every value
+/// the walk does not write itself comes through this one call, so
+/// `write_array` keeps `write_value` as its only caller and is compiled as it
+/// is for `to_writer`: each typed-array loop stays its own out-of-line
+/// `write_seq`, instead of all of them being inlined into one large
+/// `write_array`.
+#[inline(never)]
+fn compact_generic(out: &mut Vec<u8>, value: &IValue) {
+    write_value(out, &mut CompactFormatter, value).expect("writing to a Vec cannot fail");
 }
 
 /// Appends `[,]"s"[:]`: the comma when `comma`, the colon when `colon`.
