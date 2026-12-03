@@ -275,7 +275,7 @@ impl IString {
                 debug_assert!(crate::json_writer::find_escape(s.as_bytes(), 0).is_none());
                 true
             }
-            BIT_SCAN => crate::json_writer::find_escape(s.as_bytes(), 0).is_none(),
+            BIT_SCAN => crate::json_writer::is_escape_free(s.as_bytes()),
             _ => false,
         };
         unsafe {
@@ -301,6 +301,10 @@ impl IString {
         }
     }
 
+    // Inlined into each caller, so that `intern`, `intern_escape_free` and `intern_scanned` are
+    // each one function with the shape `intern` has without the bit; they differ only in the
+    // constant the allocation closure ORs into the header.
+    #[inline(always)]
     fn intern_with_allocator<const BIT: u8, A: FnOnce(Layout) -> *mut u8>(
         s: &str,
         allocator: A,
@@ -320,7 +324,7 @@ impl IString {
         k.upgrade()
     }
 
-    #[inline]
+    #[inline(always)]
     fn intern_bit<const BIT: u8>(s: &str) -> Self {
         if s.is_empty() {
             Self::new()
@@ -334,14 +338,15 @@ impl IString {
     /// [`IString::intern`] for bytes the caller knows need no escaping in JSON text (no `"`, no
     /// `\\`, no byte below 0x20): a new heap string is marked escape-free without a scan. A string
     /// already in the cache is returned as it is.
-    #[inline]
+    // Out of line, as `intern` is: inlining it into the parser's visitors grows them for no gain.
+    #[inline(never)]
     pub(crate) fn intern_escape_free(s: &str) -> Self {
         Self::intern_bit::<BIT_CLEAN>(s)
     }
 
     /// [`IString::intern`] that scans the bytes of a string new to the cache and marks it
     /// escape-free if they are clean. For decoders that have not examined the bytes (CBOR).
-    #[inline]
+    #[inline(never)]
     pub(crate) fn intern_scanned(s: &str) -> Self {
         Self::intern_bit::<BIT_SCAN>(s)
     }
@@ -353,9 +358,7 @@ impl IString {
     pub fn concat(&self, tail: &str) -> Self {
         let (head, head_clean) = self.as_str_escape_free();
         let joined = [head, tail].concat();
-        if (head_clean || head.is_empty())
-            && crate::json_writer::find_escape(tail.as_bytes(), 0).is_none()
-        {
+        if (head_clean || head.is_empty()) && crate::json_writer::is_escape_free(tail.as_bytes()) {
             Self::intern_escape_free(&joined)
         } else {
             Self::intern(&joined)
@@ -610,6 +613,9 @@ impl From<IString> for String {
 }
 
 impl PartialEq for IString {
+    // Inlined as before the bit: the masked `len()` tipped the inliner out of the object
+    // table's probe loop (`SplitHeader::find_bucket`).
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         if self.0.raw_eq(&other.0) {
             // if we have the same exact point we know they are equals.
