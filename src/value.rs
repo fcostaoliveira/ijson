@@ -1350,6 +1350,40 @@ mod tests_defrag {
         }
     }
 
+    #[test]
+    fn defrag_carries_the_escape_free_bit_over() {
+        // EXP-043d: marked strings stay marked, unmarked ones stay unmarked, no rescan.
+        let text = r#"{"043d defrag marked key": "043d defrag: a marked string value",
+                       "k2": "043d defrag: an escaped \" string value"}"#;
+        let mut de = serde_json::Deserializer::from_str(text);
+        let val = crate::IValueDeserSeed::new(None)
+            .deserialize_json_compact_objects(&mut de)
+            .unwrap();
+        let unknown = IValue::from("043d defrag: an unmarked clean string");
+        let bits = |v: &IValue| -> Vec<bool> {
+            v.as_object()
+                .unwrap()
+                .iter()
+                .flat_map(|(k, v)| {
+                    [
+                        k.as_str_escape_free().1,
+                        v.as_string().unwrap().as_str_escape_free().1,
+                    ]
+                })
+                .collect()
+        };
+        let before = bits(&val);
+        assert_eq!(before, [true, true, true, false]);
+        let (d, du) = (val.clone(), unknown.clone());
+        crate::reinit_shared_string_cache();
+        let d = d.defrag(&mut DummyDefragAllocator);
+        let du = du.defrag(&mut DummyDefragAllocator);
+        assert_eq!(bits(&d), before);
+        assert!(!du.as_string().unwrap().as_str_escape_free().1);
+        assert_eq!(d, val);
+        assert_eq!(crate::to_string(&d), serde_json::to_string(&d).unwrap());
+    }
+
     fn test_defrag_generic(val: IValue) {
         let defrag_val = val.clone();
         crate::reinit_shared_string_cache();

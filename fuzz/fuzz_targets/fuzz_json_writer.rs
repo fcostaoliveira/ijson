@@ -39,10 +39,30 @@ fn check(v: &IValue) {
     assert_eq!(got, want, "pretty output differs");
 }
 
+/// Every path that creates strings, one at a time (each value is dropped before the next path
+/// runs), so each string's escape-free bit comes from the path under test (EXP-043d).
 fn parse_all_ways(text: &str) {
-    let mut de = serde_json::Deserializer::from_str(text);
-    if let Ok(v) = IValueDeserSeed::new(None).deserialize_compact_objects(&mut de) {
-        check(&v);
+    // JSON.SET: serde_json over JSON text, strings marked by the parser.
+    {
+        let mut de = serde_json::Deserializer::from_str(text);
+        if let Ok(v) = IValueDeserSeed::new(None).deserialize_json_compact_objects(&mut de) {
+            check(&v);
+            check_concat(&v);
+        }
+    }
+    // Generic entry point: unmarked strings; then CBOR decode (strings scanned when new).
+    let cbor = {
+        let mut de = serde_json::Deserializer::from_str(text);
+        match IValueDeserSeed::new(None).deserialize_compact_objects(&mut de) {
+            Ok(v) => {
+                check(&v);
+                Some(ijson::encode(&v))
+            }
+            Err(_) => None,
+        }
+    };
+    if let Some(bytes) = cbor {
+        check(&ijson::decode(&bytes).unwrap());
     }
     for t in [
         FloatType::F16,
@@ -55,6 +75,33 @@ fn parse_all_ways(text: &str) {
         {
             check(&v);
         }
+        let mut de = serde_json::Deserializer::from_str(text);
+        if let Ok(v) = IValueDeserSeed::new(Some(FPHAConfig::new_with_type(t)))
+            .deserialize_json_compact_objects(&mut de)
+        {
+            check(&v);
+        }
+    }
+}
+
+/// JSON.STRAPPEND: a top-level string split in two and rebuilt with `IString::concat` from a
+/// head parsed as JSON text.
+fn check_concat(v: &IValue) {
+    let Some(s) = v.as_string() else { return };
+    let s = s.as_str().to_owned();
+    // At most about 16 cuts, so long strings do not make the target quadratic.
+    let step = (s.len() / 16).max(1);
+    for cut in (0..=s.len())
+        .step_by(step)
+        .filter(|&i| s.is_char_boundary(i))
+    {
+        let (head, tail) = s.split_at(cut);
+        let head_src = serde_json::to_string(head).unwrap();
+        let mut de = serde_json::Deserializer::from_str(&head_src);
+        let parsed = IValueDeserSeed::new(None)
+            .deserialize_json_compact_objects(&mut de)
+            .unwrap();
+        check(&IValue::from(parsed.as_string().unwrap().concat(tail)));
     }
 }
 
