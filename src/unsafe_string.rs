@@ -424,6 +424,9 @@ impl IString {
     }
 
     /// Obtains a `&str` from this `IString`. This is a cheap operation.
+    // Inlined as before the escape-free bit: the masked `len()` made the heap branch larger and
+    // LLVM stopped inlining this into serde's `IArray::serialize` loop.
+    #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
         if self.is_inline() {
