@@ -1237,46 +1237,48 @@ impl IArray {
         )
     }
 
-    /// Whether `reserve(additional)` would reallocate. Mirrors its test.
-    #[inline(always)]
-    fn needs_grow(&self, additional: usize) -> bool {
+    /// `reserve(additional)` for `try_extend`, except that a non-empty typed array
+    /// that would have to grow is left alone and `true` is returned: its first item
+    /// may retag it into a new allocation, which `extend_deferred_first` checks.
+    /// Out of line like `reserve`, so `try_extend` keeps its one call.
+    #[inline(never)]
+    fn reserve_for_extend(&mut self, additional: usize) -> Result<bool, IJsonError> {
+        let additional32 = u32::try_from(additional).map_err(|_| AllocError)?;
         let hd = self.header();
-        match u32::try_from(additional)
-            .ok()
-            .and_then(|a| hd.len().checked_add(a))
-        {
-            Some(desired) => hd.cap() < desired,
-            None => true,
+        let current_capacity = hd.cap();
+        let len = hd.len();
+        let desired_capacity = len.checked_add(additional32).ok_or(AllocError)?;
+        if current_capacity >= desired_capacity {
+            return Ok(false);
         }
+        if len > 0 && hd.type_tag() != ArrayTag::Heterogeneous {
+            return Ok(true);
+        }
+        self.resize_internal(cmp::max(current_capacity * 2, desired_capacity.max(4)))?;
+        Ok(false)
     }
 
-    /// `try_extend` of a non-empty typed array that has no room for the items:
-    /// a first item that retags the array replaces the allocation, so growing the
-    /// old one first would be a reallocation thrown away. Only reached when
-    /// `try_extend` was about to reallocate anyway.
+    /// First item of a `try_extend` that `reserve_for_extend` deferred (a non-empty
+    /// typed array without room). A non-number always retags a typed array
+    /// (`can_push_directly` is false for it) into a new allocation, so growing the
+    /// old one first would be a reallocation thrown away; numbers keep the old
+    /// order (reserve, then push), so the type test stays in one place.
     #[cold]
     #[inline(never)]
-    fn try_extend_growing_typed<I: Iterator<Item = IValue>>(
+    fn extend_deferred_first(
         &mut self,
-        mut iter: I,
+        first: Option<IValue>,
         additional: usize,
     ) -> Result<(), IJsonError> {
-        let Some(first) = iter.next() else {
-            return self.reserve(additional);
-        };
-        if !self.retags_on(&first, self.header().type_tag()) {
-            self.reserve(additional)?;
+        match first {
+            None => self.reserve(additional),
+            Some(first) => {
+                if first.is_number() {
+                    self.reserve(additional)?;
+                }
+                self.push(first)
+            }
         }
-        self.push(first)?;
-        for v in iter {
-            self.push(v)?;
-        }
-        Ok(())
-    }
-
-    /// Whether storing `item` in this non-empty array moves it to another tag.
-    fn retags_on(&self, item: &IValue, current_tag: ArrayTag) -> bool {
-        !(current_tag == ArrayTag::Heterogeneous || self.can_push_directly(item, current_tag))
     }
 
     /// Check if an item can be pushed directly to a typed array without promotion
@@ -1592,15 +1594,11 @@ pub use crate::convert::{TryCollect, TryExtend, TryFromIterator};
 
 impl<U: Into<IValue> + private::Sealed> TryExtend<U> for IArray {
     fn try_extend(&mut self, iter: impl IntoIterator<Item = U>) -> Result<(), IJsonError> {
-        let iter = iter.into_iter();
+        let mut iter = iter.into_iter();
         let additional = iter.size_hint().0;
-        if self.needs_grow(additional)
-            && self.len() > 0
-            && self.header().type_tag() != ArrayTag::Heterogeneous
-        {
-            return self.try_extend_growing_typed(iter.map(Into::into), additional);
+        if self.reserve_for_extend(additional)? {
+            self.extend_deferred_first(iter.next().map(Into::into), additional)?;
         }
-        self.reserve(additional)?;
         for v in iter {
             self.push(v)?;
         }
