@@ -187,6 +187,28 @@ where
     f.end_array(w)
 }
 
+/// [`write_seq`] for a heterogeneous array, with the next element's heap header prefetched
+/// while the current one is written.
+#[inline]
+fn write_values<W, F>(w: &mut W, f: &mut F, items: &[IValue]) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+    F: ?Sized + Formatter,
+{
+    f.begin_array(w)?;
+    let mut first = true;
+    for (i, v) in items.iter().enumerate() {
+        if let Some(next) = items.get(i + 1) {
+            next.prefetch_heap();
+        }
+        f.begin_array_value(w, first)?;
+        write_value(w, f, v)?;
+        f.end_array_value(w)?;
+        first = false;
+    }
+    f.end_array(w)
+}
+
 fn write_array<W, F>(w: &mut W, f: &mut F, a: &IArray) -> io::Result<()>
 where
     W: ?Sized + io::Write,
@@ -199,7 +221,7 @@ where
     // through `serialize_f32`; F16/BF16 elements through the shortest f64
     // that round-trips the half value.
     match a.as_slice() {
-        ArraySliceRef::Heterogeneous(s) => write_seq(w, f, s, |w, f, v| write_value(w, f, v)),
+        ArraySliceRef::Heterogeneous(s) => write_values(w, f, s),
         ArraySliceRef::I8(s) => write_seq(w, f, s, |w, f, &v| f.write_i64(w, v.into())),
         ArraySliceRef::U8(s) => write_seq(w, f, s, |w, f, &v| f.write_i64(w, v.into())),
         ArraySliceRef::I16(s) => write_seq(w, f, s, |w, f, &v| f.write_i64(w, v.into())),
@@ -238,7 +260,16 @@ where
 {
     f.begin_object(w)?;
     let mut first = true;
-    for (k, v) in o {
+    let mut entries = o.iter();
+    let mut next = entries.next();
+    while let Some((k, v)) = next {
+        next = entries.next();
+        if let Some((nk, nv)) = next {
+            // Start the first-touch loads of the next entry (its key's header and text, its
+            // value's header) while this entry is written.
+            nk.0.prefetch_heap();
+            nv.prefetch_heap();
+        }
         f.begin_object_key(w, first)?;
         write_istr(w, f, k)?;
         f.end_object_key(w)?;

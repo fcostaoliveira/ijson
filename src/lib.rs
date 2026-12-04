@@ -38,6 +38,7 @@ pub use unsafe_string::IString;
 
 pub mod convert;
 pub mod error;
+mod prefetch;
 mod thin;
 mod value;
 

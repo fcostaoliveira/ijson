@@ -280,6 +280,24 @@ impl IValue {
     fn is_ptr(&self) -> bool {
         self.ptr_usize() >= ALIGNMENT
     }
+    /// Hints the CPU to start loading the heap header of this value (the string header and the
+    /// first bytes of its text, the array or object header, a boxed number) into L1. Inline
+    /// values have no heap part; for them the hint targets this handle itself, which is already
+    /// being read, so no branch is taken on the type. Never faults; not a memory access to Rust.
+    #[inline(always)]
+    pub(crate) fn prefetch_heap(&self) {
+        let p = self.ptr_usize();
+        let tag = p % ALIGNMENT;
+        let inline = p < ALIGNMENT
+            || tag == TypeTag::InlineInt as usize
+            || tag == TypeTag::InlineString as usize;
+        let target = if inline {
+            self as *const Self as usize
+        } else {
+            p - tag
+        };
+        crate::prefetch::read(target as *const u8);
+    }
     fn type_tag(&self) -> TypeTag {
         self.ptr_usize().into()
     }
