@@ -64,6 +64,13 @@ where
 /// registers, each token is checked against the end of the reserved space, `out` is grown only
 /// when a token does not fit, and its length is set once at the end. Reserve the expected size
 /// in `out` beforehand to avoid growing it at all.
+///
+/// Numbers are formatted in place rather than through `CompactFormatter`: integers as their
+/// decimal digits (the only spelling serde_json's `itoa` can produce), floats with
+/// `ryu::raw::format64` / `format32`, which is what serde_json 1.0.146's `CompactFormatter`
+/// calls. A serde_json that formats floats differently (1.0.154 and later use another
+/// formatter) breaks the byte identity of float tokens; the tests compare against the linked
+/// serde_json and catch it.
 pub fn write_compact_into(out: &mut Vec<u8>, value: &IValue) {
     let c = Cur::of(out);
     let c = cur_value(out, c, value);
@@ -421,6 +428,15 @@ impl Cur {
         }
     }
 
+    /// Moves the cursor past `n` bytes written at `self.p`. Needs `n` bytes of room, all written.
+    #[inline(always)]
+    unsafe fn advance(self, n: usize) -> Cur {
+        Cur {
+            p: self.p.add(n),
+            end: self.end,
+        }
+    }
+
     /// Copies `bytes`. Needs `bytes.len()` bytes of room.
     #[inline(always)]
     unsafe fn bytes(self, bytes: &[u8]) -> Cur {
@@ -432,57 +448,128 @@ impl Cur {
     }
 }
 
-/// An integer token, as `CompactFormatter::write_i64` / `write_u64` writes it (`itoa`, which
-/// serde_json uses for every integer): formatted in `itoa`'s buffer and copied to the cursor.
+/// Room an integer token needs: at most 20 bytes (`-9223372036854775808`,
+/// `18446744073709551615`).
+const INT_ROOM: usize = 20;
+
+/// Two ASCII digits for every value below 100 (the table `itoa` uses).
+static DEC_DIGITS_LUT: [u8; 200] = *b"\
+      0001020304050607080910111213141516171819\
+      2021222324252627282930313233343536373839\
+      4041424344454647484950515253545556575859\
+      6061626364656667686970717273747576777879\
+      8081828384858687888990919293949596979899";
+
+/// Number of decimal digits of `v`.
 #[inline(always)]
-fn cur_int<I: itoa::Integer>(out: &mut Vec<u8>, c: Cur, v: I) -> Cur {
-    let mut buf = itoa::Buffer::new();
-    let s = buf.format(v).as_bytes();
-    let c = c.room(out, s.len());
-    // SAFETY: room for the digits.
-    unsafe { c.bytes(s) }
+fn decimal_len(v: u64) -> usize {
+    const POW10: [u64; 20] = {
+        let mut t = [1u64; 20];
+        let mut i = 1;
+        while i < 20 {
+            t[i] = t[i - 1] * 10;
+            i += 1;
+        }
+        t
+    };
+    let bits = 64 - (v | 1).leading_zeros() as usize;
+    // floor(log10(2^bits)) is the digit count of 2^bits - 1 or one less.
+    let t = (bits * 1233) >> 12;
+    // `v | 1` makes 0 one digit long and changes no comparison with a power of ten.
+    t + 1 - ((v | 1) < POW10[t]) as usize
 }
 
+/// Writes the decimal digits of `v` at the cursor, the way `itoa` produces them (four digits per
+/// step from the right through [`DEC_DIGITS_LUT`]), but straight into the output.
+///
+/// # Safety
+///
+/// [`INT_ROOM`] bytes of room.
+#[inline(always)]
+unsafe fn cur_digits(c: Cur, mut v: u64) -> Cur {
+    let n = decimal_len(v);
+    let lut = DEC_DIGITS_LUT.as_ptr();
+    let mut end = c.p.add(n);
+    while v >= 10_000 {
+        let rem = (v % 10_000) as usize;
+        v /= 10_000;
+        end = end.sub(4);
+        core::ptr::copy_nonoverlapping(lut.add((rem / 100) * 2), end, 2);
+        core::ptr::copy_nonoverlapping(lut.add((rem % 100) * 2), end.add(2), 2);
+    }
+    let mut v = v as usize;
+    if v >= 100 {
+        end = end.sub(2);
+        core::ptr::copy_nonoverlapping(lut.add((v % 100) * 2), end, 2);
+        v /= 100;
+    }
+    if v < 10 {
+        end = end.sub(1);
+        *end = b'0' + v as u8;
+    } else {
+        end = end.sub(2);
+        core::ptr::copy_nonoverlapping(lut.add(v * 2), end, 2);
+    }
+    debug_assert_eq!(end, c.p);
+    c.advance(n)
+}
+
+/// An integer token, as `CompactFormatter::write_i64` writes it: the decimal digits, after a
+/// `-` for negative values (a decimal integer has one spelling, so this is `itoa`'s output).
 #[inline(always)]
 fn cur_i64(out: &mut Vec<u8>, c: Cur, v: i64) -> Cur {
-    cur_int(out, c, v)
+    let mut c = c.room(out, INT_ROOM);
+    // SAFETY: `INT_ROOM` bytes of room: the sign and at most 19 digits.
+    unsafe {
+        if v < 0 {
+            c = c.byte(b'-');
+        }
+        cur_digits(c, v.unsigned_abs())
+    }
 }
 
+/// An integer token, as `CompactFormatter::write_u64` writes it.
 #[inline(always)]
 fn cur_u64(out: &mut Vec<u8>, c: Cur, v: u64) -> Cur {
-    cur_int(out, c, v)
+    let c = c.room(out, INT_ROOM);
+    // SAFETY: `INT_ROOM` bytes of room.
+    unsafe { cur_digits(c, v) }
 }
 
-/// A float token through serde_json's own `CompactFormatter` (whatever float formatter the linked
-/// serde_json uses), written straight into `out`: the cursor's length is set first and the cursor
-/// is rebuilt after, so floats cost what they cost through `to_writer`.
-#[inline(never)]
-fn cur_formatted_float(
-    out: &mut Vec<u8>,
-    c: Cur,
-    write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
-) -> Cur {
-    // SAFETY: the cursor's invariant (see `Cur::commit`).
-    unsafe { c.commit(out) };
-    write(out).expect("writing to a Vec cannot fail");
-    Cur::of(out)
-}
+/// Room a float token needs: `ryu` writes at most 24 bytes for an f64 and 16 for an f32.
+const F64_ROOM: usize = 24;
+const F32_ROOM: usize = 16;
 
-/// serde_json's `serialize_f64`: NaN and infinities are written as `null`.
+/// serde_json's `serialize_f64`: NaN and infinities are written as `null`. A finite value is
+/// what `CompactFormatter::write_f64` writes (`ryu::Buffer::format_finite`, which is
+/// `ryu::raw::format64` into the buffer), formatted once, straight into the cursor.
+///
+/// Byte identity holds while the linked serde_json formats floats with `ryu` (1.0.146 does);
+/// the writer's unit tests and `tests/json_writer_diff.rs` compare against serde_json's output.
 #[inline(always)]
 fn cur_f64(out: &mut Vec<u8>, c: Cur, v: f64) -> Cur {
     if v.is_finite() {
-        cur_formatted_float(out, c, |w| CompactFormatter.write_f64(w, v))
+        let c = c.room(out, F64_ROOM);
+        // SAFETY: `v` is finite and there are `F64_ROOM` bytes of room.
+        unsafe {
+            let n = ryu::raw::format64(v, c.p);
+            c.advance(n)
+        }
     } else {
         cur_lit(out, c, b"null")
     }
 }
 
-/// serde_json's `serialize_f32`.
+/// serde_json's `serialize_f32`, formatted like [`cur_f64`] with `ryu::raw::format32`.
 #[inline(always)]
 fn cur_f32(out: &mut Vec<u8>, c: Cur, v: f32) -> Cur {
     if v.is_finite() {
-        cur_formatted_float(out, c, |w| CompactFormatter.write_f32(w, v))
+        let c = c.room(out, F32_ROOM);
+        // SAFETY: `v` is finite and there are `F32_ROOM` bytes of room.
+        unsafe {
+            let n = ryu::raw::format32(v, c.p);
+            c.advance(n)
+        }
     } else {
         cur_lit(out, c, b"null")
     }
@@ -1171,6 +1258,20 @@ mod tests {
         check(&IValue::NULL);
         check(&IValue::from("plain"));
         check(&IValue::from(""));
+    }
+
+    #[test]
+    fn decimal_len_counts_digits() {
+        let mut p = 1u64;
+        for d in 1..=20 {
+            assert_eq!(decimal_len(p), d, "{p}");
+            if d > 1 {
+                assert_eq!(decimal_len(p - 1), d - 1, "{}", p - 1);
+            }
+            p = p.wrapping_mul(10);
+        }
+        assert_eq!(decimal_len(0), 1);
+        assert_eq!(decimal_len(u64::MAX), 20);
     }
 
     #[test]

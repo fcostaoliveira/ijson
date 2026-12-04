@@ -30,8 +30,8 @@ dashmap = { version = "5.4", features = ["raw-api"] }
 lazy_static = "1.4.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Integer tokens of the compact writer, as serde_json's CompactFormatter writes them.
-itoa = "1"
+# Float tokens of the compact writer, formatted as serde_json 1.0.146's CompactFormatter formats them.
+ryu = "1"
 ctor = { version = "0.1.16", optional = true }
 paste = "1.0.15"
 ciborium = { git = "https://github.com/RedisJSON/ciborium", branch = "main" }
