@@ -727,6 +727,11 @@ impl ArrayTag {
     }
 }
 
+/// Marks the branch that calls it as the less likely one (stable-Rust idiom for a branch weight).
+#[cold]
+#[inline]
+fn int_side() {}
+
 impl IArray {
     fn layout(cap: u32, tag: ArrayTag) -> Result<Layout, LayoutError> {
         Ok(Layout::new::<Header>()
@@ -1180,6 +1185,8 @@ impl IArray {
         // directly when it can and otherwise takes the general path itself. Every other item
         // falls through to the general path below, with the same code as before this fast path.
         if item.is_inline_int() {
+            // Block-layout hint only: keeps the non-integer path the fall-through.
+            int_side();
             return self.push_int_item(item);
         }
         self.push_general(item)
