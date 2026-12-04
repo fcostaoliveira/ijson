@@ -272,7 +272,7 @@ where
                 // `end_string` append, without a libc `memcpy` call for the text.
                 match word {
                     Some(word) => push_inline_quoted(out, word, s.len()),
-                    None => push_small_quoted(out, s.as_bytes()),
+                    None => push_small_reserved(out, s.as_bytes()),
                 }
                 return Ok(());
             }
@@ -336,40 +336,22 @@ fn as_vec<W: ?Sized>(w: &mut W) -> Option<&mut Vec<u8>> {
     }
 }
 
-/// Appends `"` + `s` + `"` for `1 <= s.len() <= SMALL_STRING`: one reserve, the text copied with
-/// two overlapping loads and stores of the widest size that fits (8, 4, 2 or 1 bytes).
+/// Appends `"` + `s` + `"` for `1 <= s.len() <= SMALL_STRING` after one reserve: the two quotes are
+/// byte stores and the text is one non-overlapping copy (`ptr::copy_nonoverlapping`, a libc
+/// `memcpy` call for a run-time length) into the reserved space.
 #[inline(always)]
-fn push_small_quoted(out: &mut Vec<u8>, s: &[u8]) {
+fn push_small_reserved(out: &mut Vec<u8>, s: &[u8]) {
     let n = s.len();
     debug_assert!(n >= 1 && n <= SMALL_STRING);
     out.reserve(n + 2);
-    // Safety: `n + 2` bytes are reserved past `out.len()`; every load reads inside `s` and every
-    // store writes inside `out[len .. len + n + 2]`.
+    // Safety: `n + 2` bytes are reserved past `out.len()`; the copy reads `s` and writes
+    // `out[len + 1 .. len + 1 + n]`, which `s` (a borrowed string) cannot overlap.
     unsafe {
         let len = out.len();
         let dst = out.as_mut_ptr().add(len);
-        let src = s.as_ptr();
         dst.write(b'"');
-        let d = dst.add(1);
-        if n >= 8 {
-            let a = src.cast::<u64>().read_unaligned();
-            let b = src.add(n - 8).cast::<u64>().read_unaligned();
-            d.cast::<u64>().write_unaligned(a);
-            d.add(n - 8).cast::<u64>().write_unaligned(b);
-        } else if n >= 4 {
-            let a = src.cast::<u32>().read_unaligned();
-            let b = src.add(n - 4).cast::<u32>().read_unaligned();
-            d.cast::<u32>().write_unaligned(a);
-            d.add(n - 4).cast::<u32>().write_unaligned(b);
-        } else if n >= 2 {
-            let a = src.cast::<u16>().read_unaligned();
-            let b = src.add(n - 2).cast::<u16>().read_unaligned();
-            d.cast::<u16>().write_unaligned(a);
-            d.add(n - 2).cast::<u16>().write_unaligned(b);
-        } else {
-            d.write(src.read());
-        }
-        d.add(n).write(b'"');
+        std::ptr::copy_nonoverlapping(s.as_ptr(), dst.add(1), n);
+        dst.add(n + 1).write(b'"');
         out.set_len(len + n + 2);
     }
 }
