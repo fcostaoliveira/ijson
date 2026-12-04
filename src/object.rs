@@ -561,13 +561,28 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     }
 
     // SAFETY: there must be capacity for one more entry, and key must be absent.
+    //
+    // An object without a table has nothing to probe or shift: the entry is appended. The test
+    // comes first and is inlined into the caller, so the small-object path builds no probe state
+    // (`split()`, the `Vacancy`) and makes no call.
+    #[inline]
     unsafe fn push_unique(&mut self, key: IString, value: IValue) {
+        if has_table(self.cap()) {
+            self.push_unique_table(key, value);
+        } else {
+            self.push(key, value);
+        }
+    }
+    // The table half of `push_unique`.
+    // SAFETY: as `push_unique`, and the object has a table.
+    #[inline(never)]
+    unsafe fn push_unique_table(&mut self, key: IString, value: IValue) {
         let vacancy = self
             .split()
             .find_bucket_impl::<false>(&key)
             .expect_err("unique insertion only finds vacant buckets");
         let index = self.push(key, value);
-        self.reborrow().split_mut().shift(vacancy, index);
+        self.reborrow().split_mut().shift_table(vacancy, index);
     }
     fn clear(&mut self) {
         // Clear the table
