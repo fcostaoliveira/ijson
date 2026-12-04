@@ -4,8 +4,9 @@
 //! `serde_json::Serializer::with_formatter(writer, formatter)`) on the same
 //! value: every token goes through the same [`Formatter`] method serde_json
 //! would call, in the same order, with the same arguments. Numbers are
-//! therefore formatted by whatever `serde_json` (and so `ryu` / `itoa`) is
-//! linked, and a custom formatter (indentation, newlines, spaces) sees exactly
+//! therefore formatted as the linked `serde_json` formats them (finite `f64`
+//! digits for serde_json's own formatters come from `zmij`, checked to be the
+//! same bytes; see [`write_finite_f64`]), and a custom formatter (indentation, newlines, spaces) sees exactly
 //! the calls it sees from serde_json.
 //!
 //! What differs is how the work is done:
@@ -17,10 +18,13 @@
 //!   building an owned [`IValue`] per element;
 //! - there is no `Serialize` / `Serializer` indirection per value.
 
+use std::any::TypeId;
 use std::io;
+use std::marker::PhantomData;
+use std::mem;
 
 use half::{bf16, f16};
-use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
+use serde_json::ser::{CharEscape, CompactFormatter, Formatter, PrettyFormatter};
 
 use crate::array::ArraySliceRef;
 use crate::ser::find_shortest_roundtrip_f64;
@@ -142,10 +146,68 @@ where
     F: ?Sized + Formatter,
 {
     if v.is_finite() {
-        f.write_f64(w, v)
+        write_finite_f64(w, f, v)
     } else {
         f.write_null(w)
     }
+}
+
+/// `f.write_f64(w, v)` for a finite `v`, with the digits from `zmij` when `F` is one of
+/// serde_json's own formatters.
+///
+/// `CompactFormatter` and `PrettyFormatter` keep serde_json's default `write_f64`: it writes
+/// `format_finite(v)` of the float formatter that serde_json links (`ryu` up to serde_json
+/// 1.0.146, `zmij` after). `zmij`'s shortest digits and layout are the same as `ryu`'s except
+/// for a positive exponent, which `zmij` writes as `e+NN` and `ryu` as `eNN`. Such a value
+/// (|v| >= 1e16) is handed to `f.write_f64`, so the bytes are the linked serde_json's in
+/// either case. Any other formatter may override `write_f64` and is always called.
+#[inline]
+fn write_finite_f64<W, F>(w: &mut W, f: &mut F, v: f64) -> io::Result<()>
+where
+    W: ?Sized + io::Write,
+    F: ?Sized + Formatter,
+{
+    if is_serde_json_formatter::<F>() {
+        let mut buffer = zmij::Buffer::new();
+        let s = buffer.format_finite(v).as_bytes();
+        // An exponent is at most `e+308`, so a `+` can only be in the last four bytes.
+        if !s[s.len().saturating_sub(4)..].contains(&b'+') {
+            return w.write_all(s);
+        }
+    }
+    f.write_f64(w, v)
+}
+
+/// `TypeId` of `T` with its lifetimes erased (the `typeid` crate's construction): `T` need not be
+/// `'static`. A compile-time constant after inlining, so the check costs nothing at run time.
+#[inline(always)]
+fn type_id_of<T: ?Sized>() -> TypeId {
+    trait NonStaticAny {
+        fn get_type_id(&self) -> TypeId
+        where
+            Self: 'static;
+    }
+    impl<T: ?Sized> NonStaticAny for PhantomData<T> {
+        fn get_type_id(&self) -> TypeId
+        where
+            Self: 'static,
+        {
+            TypeId::of::<T>()
+        }
+    }
+    let phantom = PhantomData::<T>;
+    let erased: &dyn NonStaticAny = &phantom;
+    // Safety: `get_type_id` reads no data, and lifetimes change neither a type's id nor its layout.
+    let erased: &(dyn NonStaticAny + 'static) = unsafe { mem::transmute(erased) };
+    erased.get_type_id()
+}
+
+/// `true` if `F` is serde_json's `CompactFormatter` or `PrettyFormatter`, which use serde_json's
+/// default `Formatter::write_f64`.
+#[inline(always)]
+fn is_serde_json_formatter<F: ?Sized>() -> bool {
+    let id = type_id_of::<F>();
+    id == TypeId::of::<CompactFormatter>() || id == type_id_of::<PrettyFormatter<'static>>()
 }
 
 /// serde_json's `serialize_f32`.
@@ -214,7 +276,7 @@ where
         ArraySliceRef::F64(s) => write_seq(w, f, s, |w, f, &v| {
             // A non-finite f64 converts to `IValue::NULL` on the serde path.
             if v.is_finite() {
-                f.write_f64(w, v)
+                write_finite_f64(w, f, v)
             } else {
                 f.write_null(w)
             }
@@ -853,6 +915,77 @@ mod tests {
                     check(&v);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod zmij_floats {
+    //! EXP-064-L4: finite f64 digits come from `zmij` for serde_json's own formatters; the bytes
+    //! must equal serde_json's for every value, both formatters and a custom formatter.
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// A formatter that keeps the default `write_f64` but is not one of serde_json's.
+    struct Custom;
+    impl Formatter for Custom {}
+
+    fn values() -> Vec<f64> {
+        let mut v = vec![
+            0.0, -0.0, 0.1, 0.3, 1.0, -1.5, 37.801422, -122.410437, 3.646623134613037, 1e-7, 1e15,
+            1e16, 1e17, 1.23456789e34, 2.3456789011999997e76, 5e-324, f64::MAX, f64::MIN,
+            f64::MIN_POSITIVE, f64::EPSILON,
+        ];
+        for e in -30..=30 {
+            v.push(format!("1.2345e{e}").parse().unwrap());
+            v.push(format!("-7e{e}").parse().unwrap());
+        }
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        while v.len() < 20_000 {
+            let x = f64::from_bits(r.next());
+            if x.is_finite() {
+                v.push(x);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn same_bytes_as_serde_json() {
+        let vals = values();
+        let arr = IValue::from(vals.iter().map(|&x| IValue::from(x)).collect::<Vec<_>>());
+        let expect = serde_json::to_vec(&arr).unwrap();
+        assert_eq!(to_vec(&arr).unwrap(), expect);
+        for &x in &vals {
+            let one = IValue::from(x);
+            assert_eq!(to_vec(&one).unwrap(), serde_json::to_vec(&one).unwrap(), "{x:e}");
+        }
+        let mut a = Vec::new();
+        write_json(&mut a, &mut PrettyFormatter::new(), &arr).unwrap();
+        assert_eq!(a, serde_json::to_vec_pretty(&arr).unwrap());
+        let mut b = Vec::new();
+        write_json(&mut b, &mut Custom, &arr).unwrap();
+        let mut c = Vec::new();
+        serde::Serialize::serialize(&arr, &mut serde_json::Serializer::with_formatter(&mut c, Custom))
+            .unwrap();
+        assert_eq!(b, c);
+    }
+
+    #[test]
+    fn positive_exponent_goes_to_the_formatter() {
+        // zmij writes `1e+16`; the linked serde_json decides the bytes for these.
+        for x in [1e16, 1.5e300, -2e20] {
+            let one = IValue::from(x);
+            assert_eq!(to_vec(&one).unwrap(), serde_json::to_vec(&one).unwrap());
         }
     }
 }
