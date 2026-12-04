@@ -526,7 +526,7 @@ mod escape_bit_sources {
     }
 
     fn assert_writes_like_serde(v: &IValue) {
-        assert_eq!(to_string(v), serde_json::to_string(v).unwrap());
+        assert_eq!(to_string(v).unwrap(), serde_json::to_string(v).unwrap());
     }
 
     #[test]
@@ -755,7 +755,7 @@ mod tests {
             let clean = !text.bytes().any(needs_escape);
             assert_eq!(s.as_str_escape_free(), (text, clean), "{text:?}");
             let v: IValue = s.into();
-            assert_eq!(to_string(&v), serde_json::to_string(text).unwrap());
+            assert_eq!(to_string(&v).unwrap(), serde_json::to_string(text).unwrap());
         }
     }
 
