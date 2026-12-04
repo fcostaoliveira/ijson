@@ -17,7 +17,10 @@
 //!   building an owned [`IValue`] per element;
 //! - there is no `Serialize` / `Serializer` indirection per value.
 
+use std::any::TypeId;
 use std::io;
+use std::marker::PhantomData;
+use std::mem;
 
 use half::{bf16, f16};
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
@@ -293,12 +296,108 @@ where
 {
     let (s, escape_free) = s.as_str_escape_free();
     if escape_free {
+        if s.len() <= SMALL_STRING && is_compact::<F>() {
+            if let Some(out) = as_vec(w) {
+                // The bytes `CompactFormatter`'s `begin_string`, `write_string_fragment` and
+                // `end_string` append, without a libc `memcpy` call for the text.
+                push_small_quoted(out, s.as_bytes());
+                return Ok(());
+            }
+        }
         // Only non-empty strings are reported escape-free, so the fragment is never empty.
         f.begin_string(w)?;
         f.write_string_fragment(w, s)?;
         f.end_string(w)
     } else {
         write_str(w, f, s)
+    }
+}
+
+/// Longest escape-free string [`write_istr`] copies inline into a `Vec<u8>` output.
+const SMALL_STRING: usize = 16;
+
+/// `TypeId` of `T` with its lifetimes erased (the `typeid` crate's construction): `T` need not be
+/// `'static`, and two types that differ only in lifetimes get the same id. Compile-time constant
+/// after inlining, so the checks below cost nothing at run time.
+#[inline(always)]
+fn type_id_of<T: ?Sized>() -> TypeId {
+    trait NonStaticAny {
+        fn get_type_id(&self) -> TypeId
+        where
+            Self: 'static;
+    }
+    impl<T: ?Sized> NonStaticAny for PhantomData<T> {
+        fn get_type_id(&self) -> TypeId
+        where
+            Self: 'static,
+        {
+            TypeId::of::<T>()
+        }
+    }
+    let phantom = PhantomData::<T>;
+    let erased: &dyn NonStaticAny = &phantom;
+    // Safety: `get_type_id` reads no data and lifetimes do not change a type's id or layout.
+    let erased: &(dyn NonStaticAny + 'static) = unsafe { mem::transmute(erased) };
+    erased.get_type_id()
+}
+
+/// `true` if `F` is serde_json's `CompactFormatter`, whose string tokens are a quote, the
+/// fragment's bytes and a quote.
+#[inline(always)]
+fn is_compact<F: ?Sized>() -> bool {
+    type_id_of::<F>() == TypeId::of::<CompactFormatter>()
+}
+
+/// The output as a `Vec<u8>` if the writer is one (`to_vec`) or a `&mut Vec<u8>` (`to_writer`
+/// as RedisJSON calls it).
+#[inline(always)]
+fn as_vec<W: ?Sized>(w: &mut W) -> Option<&mut Vec<u8>> {
+    if type_id_of::<W>() == type_id_of::<Vec<u8>>() {
+        // Safety: `W` is `Vec<u8>`.
+        Some(unsafe { &mut *(w as *mut W).cast::<Vec<u8>>() })
+    } else if type_id_of::<W>() == type_id_of::<&mut Vec<u8>>() {
+        // Safety: `W` is `&mut Vec<u8>` (up to lifetimes), borrowed mutably through `w`.
+        Some(unsafe { &mut **(w as *mut W).cast::<&mut Vec<u8>>() })
+    } else {
+        None
+    }
+}
+
+/// Appends `"` + `s` + `"` for `1 <= s.len() <= SMALL_STRING`: one reserve, the text copied with
+/// two overlapping loads and stores of the widest size that fits (8, 4, 2 or 1 bytes).
+#[inline(always)]
+fn push_small_quoted(out: &mut Vec<u8>, s: &[u8]) {
+    let n = s.len();
+    debug_assert!(n >= 1 && n <= SMALL_STRING);
+    out.reserve(n + 2);
+    // Safety: `n + 2` bytes are reserved past `out.len()`; every load reads inside `s` and every
+    // store writes inside `out[len .. len + n + 2]`.
+    unsafe {
+        let len = out.len();
+        let dst = out.as_mut_ptr().add(len);
+        let src = s.as_ptr();
+        dst.write(b'"');
+        let d = dst.add(1);
+        if n >= 8 {
+            let a = src.cast::<u64>().read_unaligned();
+            let b = src.add(n - 8).cast::<u64>().read_unaligned();
+            d.cast::<u64>().write_unaligned(a);
+            d.add(n - 8).cast::<u64>().write_unaligned(b);
+        } else if n >= 4 {
+            let a = src.cast::<u32>().read_unaligned();
+            let b = src.add(n - 4).cast::<u32>().read_unaligned();
+            d.cast::<u32>().write_unaligned(a);
+            d.add(n - 4).cast::<u32>().write_unaligned(b);
+        } else if n >= 2 {
+            let a = src.cast::<u16>().read_unaligned();
+            let b = src.add(n - 2).cast::<u16>().read_unaligned();
+            d.cast::<u16>().write_unaligned(a);
+            d.add(n - 2).cast::<u16>().write_unaligned(b);
+        } else {
+            d.write(src.read());
+        }
+        d.add(n).write(b'"');
+        out.set_len(len + n + 2);
     }
 }
 
@@ -885,5 +984,59 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod small_string_copy {
+    //! EXP-064-L3: escape-free strings of at most `SMALL_STRING` bytes are copied inline into a
+    //! `Vec<u8>` output; the bytes must equal serde_json's for every length and every writer.
+    use super::*;
+    use crate::IValueDeserSeed;
+
+    fn parse_json_text(text: &str) -> IValue {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let v = IValueDeserSeed::new(None)
+            .deserialize_json_compact_objects(&mut de)
+            .unwrap();
+        de.end().unwrap();
+        v
+    }
+
+    #[test]
+    fn every_length_around_the_inline_copy_writes_like_serde() {
+        let alphabet = "l3abcdefghijklmnopqrstuvwxyz0123\u{e9}\u{4e2d}";
+        for n in 0..=40 {
+            let text: String = alphabet.chars().cycle().take(n).collect();
+            for doc in [
+                format!(r#""{text}""#),
+                format!(r#"{{"{text}": ["{text}", {{"k{n}": "{text}"}}]}}"#),
+                format!(r#"["{text}\"q", "{text}"]"#),
+            ] {
+                let v = parse_json_text(&doc);
+                let want = serde_json::to_vec(&v).unwrap();
+                assert_eq!(to_vec(&v).unwrap(), want, "{doc}");
+                let mut out = b"prefix".to_vec();
+                to_writer(&mut out, &v).unwrap();
+                assert_eq!(&out[6..], &want[..], "{doc}");
+                let mut cursor = io::Cursor::new(Vec::new());
+                to_writer(&mut cursor, &v).unwrap();
+                assert_eq!(cursor.into_inner(), want, "{doc}");
+            }
+        }
+    }
+
+    #[test]
+    fn writer_type_checks() {
+        assert!(is_compact::<CompactFormatter>());
+        assert!(!is_compact::<serde_json::ser::PrettyFormatter<'static>>());
+        let mut v: Vec<u8> = Vec::new();
+        assert!(as_vec(&mut v).is_some());
+        let mut r = &mut v;
+        assert!(as_vec(&mut r).is_some());
+        let mut c = io::Cursor::new(Vec::<u8>::new());
+        assert!(as_vec(&mut c).is_none());
+        let mut s: Vec<u16> = Vec::new();
+        assert!(as_vec(&mut s).is_none());
     }
 }
