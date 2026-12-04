@@ -61,3 +61,8 @@ harness = false
 [[bench]]
 name = "corpus"
 harness = false
+
+# EXP-064-L3 gate: compact whole-document serialisation over 20,000 documents (not cache-resident).
+[[bench]]
+name = "l3gate"
+harness = false
