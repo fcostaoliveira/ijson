@@ -506,6 +506,19 @@ impl IString {
         }
     }
 
+    /// The tagged word of an inline string in memory order (`u64::from_le_bytes`), or `None` for a
+    /// heap string. Byte 0 is the tag and length, bytes `1..=len` the text and the remaining bytes
+    /// zero, so the JSON writer can emit a short string from this value without reading its bytes.
+    #[inline(always)]
+    pub(crate) fn inline_word(&self) -> Option<u64> {
+        if self.is_inline() {
+            let bytes: [u8; 8] = unsafe { *(&self.0 as *const IValue).cast::<[u8; 8]>() };
+            Some(u64::from_le_bytes(bytes))
+        } else {
+            None
+        }
+    }
+
     /// Obtains a byte slice from this `IString`. This is a cheap operation.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

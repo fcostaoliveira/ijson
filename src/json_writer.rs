@@ -263,13 +263,17 @@ where
     W: ?Sized + io::Write,
     F: ?Sized + Formatter,
 {
+    let word = s.inline_word();
     let (s, escape_free) = s.as_str_escape_free();
     if escape_free {
         if s.len() <= SMALL_STRING && is_compact::<F>() {
             if let Some(out) = as_vec(w) {
                 // The bytes `CompactFormatter`'s `begin_string`, `write_string_fragment` and
                 // `end_string` append, without a libc `memcpy` call for the text.
-                push_small_quoted(out, s.as_bytes());
+                match word {
+                    Some(word) => push_inline_quoted(out, word, s.len()),
+                    None => push_small_quoted(out, s.as_bytes()),
+                }
                 return Ok(());
             }
         }
@@ -366,6 +370,30 @@ fn push_small_quoted(out: &mut Vec<u8>, s: &[u8]) {
             d.write(src.read());
         }
         d.add(n).write(b'"');
+        out.set_len(len + n + 2);
+    }
+}
+
+/// Appends `"` + text + `"` for an escape-free inline string of `n` (1..=7) bytes, built from its
+/// tagged `word` (byte 0 tag, bytes `1..=n` text, the rest zero; memory order) without reading the
+/// text from memory and without a branch on `n`: one 8-byte store of the word with byte 0 replaced
+/// by the opening quote and, for `n <= 6`, the closing quote put in byte `n + 1`; then one byte
+/// store at offset 8, which is the closing quote for `n == 7` and spare capacity otherwise. The two
+/// stores do not overlap.
+#[inline(always)]
+fn push_inline_quoted(out: &mut Vec<u8>, word: u64, n: usize) {
+    debug_assert!((1..=7).contains(&n));
+    const QUOTE: u64 = b'"' as u64;
+    // For `n == 7` the shift is 0 and the quote lands on byte 0, which is already a quote.
+    let quoted = (word & !0xFF) | QUOTE | (QUOTE << ((8 * (n + 1)) & 63));
+    out.reserve(9);
+    // Safety: 9 bytes are reserved past `out.len()` and both stores write inside them; the first
+    // `n + 2` are the bytes the compact formatter writes, the rest is spare capacity.
+    unsafe {
+        let len = out.len();
+        let dst = out.as_mut_ptr().add(len);
+        dst.cast::<[u8; 8]>().write_unaligned(quoted.to_le_bytes());
+        dst.add(8).write(b'"');
         out.set_len(len + n + 2);
     }
 }

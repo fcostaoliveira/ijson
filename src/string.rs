@@ -311,6 +311,12 @@ impl IString {
         (hd.str(), hd.escape_free())
     }
 
+    /// The tagged word of an inline string: always `None`, this build has no inline strings.
+    #[inline(always)]
+    pub(crate) fn inline_word(&self) -> Option<u64> {
+        None
+    }
+
     /// Obtains a byte slice from this `IString`. This is a cheap operation.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
