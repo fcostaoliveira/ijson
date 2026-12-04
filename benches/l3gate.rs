@@ -50,13 +50,30 @@ fn get_root(doc: &IValue, hint: &mut usize) -> Vec<u8> {
     out
 }
 
+/// `L3_PERF_CTL=<fifo>`: the control FIFO of `perf stat --control fifo:<fifo> -D -1`. Counting is
+/// enabled when a row's routine starts and disabled when it returns, so a capture holds only the
+/// timed calls (not the parse of the set, not criterion's analysis).
+fn perf_ctl(cmd: &str) {
+    if let Ok(path) = std::env::var("L3_PERF_CTL") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = writeln!(f, "{cmd}");
+        }
+    }
+}
+
 fn gate(c: &mut Criterion) {
     ijson::init_shared_string_cache(true).ok();
     let n: usize = std::env::var("L3_N").ok().and_then(|s| s.parse().ok()).unwrap_or(N);
+    // `L3_DOC=<name>`: build only that document's set (the other's parse is skipped).
+    let only = std::env::var("L3_DOC").ok();
     let docs = [
         ("yahoo2", include_str!("fixtures/pass-jsonsl-yahoo2.json")),
         ("yelp", include_str!("fixtures/pass-jsonsl-yelp.json")),
     ];
+    let docs = docs
+        .into_iter()
+        .filter(|(name, _)| only.as_deref().map_or(true, |o| o == *name));
     let mut g = c.benchmark_group("l3");
     g.sample_size(60)
         .warm_up_time(Duration::from_secs(2))
@@ -70,6 +87,7 @@ fn gate(c: &mut Criterion) {
         assert_eq!(&get_root(&set[0], &mut hint)[1..reference.len() + 1], &reference[..]);
         let mut i = 0usize;
         g.bench_function(format!("cold/{name}"), |b| {
+            perf_ctl("enable");
             b.iter(|| {
                 let doc = &set[order[i]];
                 i += 1;
@@ -77,13 +95,18 @@ fn gate(c: &mut Criterion) {
                     i = 0;
                 }
                 black_box(get_root(doc, &mut hint))
-            })
+            });
+            perf_ctl("disable");
         });
         let one = &set[0];
         g.bench_function(format!("hot/{name}"), |b| {
-            b.iter(|| black_box(get_root(black_box(one), &mut hint)))
+            perf_ctl("enable");
+            b.iter(|| black_box(get_root(black_box(one), &mut hint)));
+            perf_ctl("disable");
         });
-        drop(set);
+        // Not dropped: freeing 20,000 documents takes the string cache's lock per string and
+        // would only add time between rows. The process exits after the last row.
+        std::mem::forget(set);
     }
     g.finish();
 }
