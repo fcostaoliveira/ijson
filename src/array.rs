@@ -1176,19 +1176,38 @@ impl IArray {
     #[inline]
     pub fn push(&mut self, item: impl Into<IValue>) -> Result<(), IJsonError> {
         let item = item.into();
-        // An inline integer for an array that already holds values and has room: one tag
-        // dispatch, one range check, one store (`push_inline_int`). Every other state takes
-        // the general path below, which owns tag selection, promotion and growth.
-        if item.is_inline_int() && self.push_inline_int(item.inline_int_bits()) {
-            // An inline integer owns no allocation: nothing to drop.
-            std::mem::forget(item);
-            return Ok(());
+        // An inline integer goes to one out-of-line handler (`push_int_item`), which stores it
+        // directly when it can and otherwise takes the general path itself. Every other item
+        // falls through to the general path below, with the same code as before this fast path.
+        if item.is_inline_int() {
+            return self.push_int_item(item);
         }
+        self.push_general(item)
+    }
+
+    /// The general push: tag selection, promotion and growth, then the store.
+    #[inline(always)]
+    fn push_general(&mut self, item: IValue) -> Result<(), IJsonError> {
         self.prepare_for_item(&item)?;
         unsafe {
             self.header_mut().push(item);
         }
         Ok(())
+    }
+
+    /// Pushes an inline integer: stored by `push_inline_int` when the array's tag and room
+    /// allow it, otherwise by the general path.
+    /// Out of line on purpose: `push` is inlined into its callers (serde_json's per-element
+    /// dispatch, `try_extend`'s loop), whose non-integer path must keep the shape it has
+    /// without this fast path.
+    #[inline(never)]
+    fn push_int_item(&mut self, item: IValue) -> Result<(), IJsonError> {
+        if self.push_inline_int(item.inline_int_bits()) {
+            // An inline integer owns no allocation: nothing to drop.
+            std::mem::forget(item);
+            return Ok(());
+        }
+        self.push_general(item)
     }
 
     /// Stores the inline integer `value` at the end of a non-empty array that has room for it
@@ -1198,9 +1217,7 @@ impl IArray {
     /// value outside the element range), so the caller takes the general path. In the states
     /// it accepts, `prepare_for_item` would neither retag, promote nor grow, and
     /// `HeaderMut::push` would store the same value in the same slot.
-    /// Out of line on purpose: `push` is inlined into serde_json's per-element dispatch, which
-    /// must stay as small as it is without this method (EXP-001d).
-    #[inline(never)]
+    #[inline(always)]
     fn push_inline_int(&mut self, raw: usize) -> bool {
         use ArrayTag::*;
         let value = raw as i64 >> crate::value::TAG_SIZE_BITS;
