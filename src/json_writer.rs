@@ -597,7 +597,12 @@ fn cur_value(out: &mut Vec<u8>, c: Cur, value: &IValue) -> Cur {
 }
 
 /// [`write_number`] through the cursor.
-#[inline]
+///
+/// Kept out of line: the integer digit loop and the float call inlined here at every number site
+/// of [`cur_value`] made that recursive function about 2 KiB larger, and the deep-nesting rows
+/// paid for it. One call per number keeps the hot walk compact; typed arrays still format their
+/// elements inline in their own loops.
+#[inline(never)]
 fn cur_number(out: &mut Vec<u8>, c: Cur, n: &INumber) -> Cur {
     if n.has_decimal_point() {
         cur_f64(out, c, n.to_f64().unwrap())
