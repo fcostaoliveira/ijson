@@ -432,41 +432,47 @@ impl Cur {
     }
 }
 
-/// Room a number needs: `itoa` writes at most 20 bytes, `ryu` at most 24.
-const NUMBER_ROOM: usize = 32;
-
-/// Writes a number token the way `CompactFormatter` does (`itoa` / `ryu` through serde_json):
-/// the formatter writes into a stack buffer, which is copied to the cursor.
+/// An integer token, as `CompactFormatter::write_i64` / `write_u64` writes it (`itoa`, which
+/// serde_json uses for every integer): formatted in `itoa`'s buffer and copied to the cursor.
 #[inline(always)]
-fn cur_formatted(
-    out: &mut Vec<u8>,
-    c: Cur,
-    write: impl FnOnce(&mut &mut [u8]) -> io::Result<()>,
-) -> Cur {
-    let mut buf = [0u8; NUMBER_ROOM];
-    let mut w = &mut buf[..];
-    write(&mut w).expect("a number fits in 32 bytes");
-    let n = NUMBER_ROOM - w.len();
-    let c = c.room(out, n);
-    // SAFETY: `n` bytes of room.
-    unsafe { c.bytes(&buf[..n]) }
+fn cur_int<I: itoa::Integer>(out: &mut Vec<u8>, c: Cur, v: I) -> Cur {
+    let mut buf = itoa::Buffer::new();
+    let s = buf.format(v).as_bytes();
+    let c = c.room(out, s.len());
+    // SAFETY: room for the digits.
+    unsafe { c.bytes(s) }
 }
 
 #[inline(always)]
 fn cur_i64(out: &mut Vec<u8>, c: Cur, v: i64) -> Cur {
-    cur_formatted(out, c, |w| CompactFormatter.write_i64(w, v))
+    cur_int(out, c, v)
 }
 
 #[inline(always)]
 fn cur_u64(out: &mut Vec<u8>, c: Cur, v: u64) -> Cur {
-    cur_formatted(out, c, |w| CompactFormatter.write_u64(w, v))
+    cur_int(out, c, v)
+}
+
+/// A float token through serde_json's own `CompactFormatter` (whatever float formatter the linked
+/// serde_json uses), written straight into `out`: the cursor's length is set first and the cursor
+/// is rebuilt after, so floats cost what they cost through `to_writer`.
+#[inline(never)]
+fn cur_formatted_float(
+    out: &mut Vec<u8>,
+    c: Cur,
+    write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+) -> Cur {
+    // SAFETY: the cursor's invariant (see `Cur::commit`).
+    unsafe { c.commit(out) };
+    write(out).expect("writing to a Vec cannot fail");
+    Cur::of(out)
 }
 
 /// serde_json's `serialize_f64`: NaN and infinities are written as `null`.
 #[inline(always)]
 fn cur_f64(out: &mut Vec<u8>, c: Cur, v: f64) -> Cur {
     if v.is_finite() {
-        cur_formatted(out, c, |w| CompactFormatter.write_f64(w, v))
+        cur_formatted_float(out, c, |w| CompactFormatter.write_f64(w, v))
     } else {
         cur_lit(out, c, b"null")
     }
@@ -476,7 +482,7 @@ fn cur_f64(out: &mut Vec<u8>, c: Cur, v: f64) -> Cur {
 #[inline(always)]
 fn cur_f32(out: &mut Vec<u8>, c: Cur, v: f32) -> Cur {
     if v.is_finite() {
-        cur_formatted(out, c, |w| CompactFormatter.write_f32(w, v))
+        cur_formatted_float(out, c, |w| CompactFormatter.write_f32(w, v))
     } else {
         cur_lit(out, c, b"null")
     }
