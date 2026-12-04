@@ -1382,7 +1382,7 @@ mod tests_defrag {
         assert_eq!(bits(&d), before);
         assert!(!du.as_string().unwrap().as_str_escape_free().1);
         assert_eq!(d, val);
-        assert_eq!(crate::to_string(&d), serde_json::to_string(&d).unwrap());
+        assert_eq!(crate::to_string(&d).unwrap(), serde_json::to_string(&d).unwrap());
     }
 
     fn test_defrag_generic(val: IValue) {
