@@ -57,15 +57,32 @@ where
     write_value(&mut writer, &mut CompactFormatter, value)
 }
 
+/// Appends `value` as compact JSON text to `out`.
+///
+/// Produces exactly the bytes `serde_json::to_writer(&mut *out, value)` appends. Unlike
+/// [`to_writer`], it writes through a raw cursor into `out`'s spare capacity: the cursor lives in
+/// registers, each token is checked against the end of the reserved space, `out` is grown only
+/// when a token does not fit, and its length is set once at the end. Reserve the expected size
+/// in `out` beforehand to avoid growing it at all.
+pub fn write_compact_into(out: &mut Vec<u8>, value: &IValue) {
+    let c = Cur::of(out);
+    let c = cur_value(out, c, value);
+    // SAFETY: `c.p` is inside `out`'s allocation (at most its end), and every byte from the old
+    // length up to it was written by the cursor.
+    unsafe { c.commit(out) };
+}
+
 /// Serialises `value` as compact JSON text into a new byte vector.
 ///
 /// Produces exactly the bytes `serde_json::to_vec(value)` produces.
 ///
 /// # Errors
 ///
-/// Propagates errors from the writer.
+/// Never fails; the `Result` is kept for the signature's sake.
 pub fn to_vec(value: &IValue) -> io::Result<Vec<u8>> {
-    to_vec_with_formatter(value, &mut CompactFormatter)
+    let mut out = Vec::with_capacity(INITIAL_CAPACITY);
+    write_compact_into(&mut out, value);
+    Ok(out)
 }
 
 /// Serialises `value` as compact JSON text into a new string.
@@ -335,6 +352,320 @@ where
         f.write_string_fragment(w, unsafe { s.get_unchecked(start..) })?;
     }
     Ok(())
+}
+
+/// The compact writer's output cursor: the next byte to write and the end of the reserved space
+/// of the output `Vec`. It is passed and returned by value (two registers), so the walk never
+/// reloads the `Vec`'s pointer, length or capacity from memory between tokens; the `Vec` itself
+/// is only touched when a token does not fit ([`Cur::grow`]) and once at the end
+/// ([`Cur::commit`]).
+#[derive(Clone, Copy)]
+struct Cur {
+    p: *mut u8,
+    end: *mut u8,
+}
+
+impl Cur {
+    #[inline(always)]
+    fn of(out: &mut Vec<u8>) -> Cur {
+        let len = out.len();
+        let cap = out.capacity();
+        let base = out.as_mut_ptr();
+        // SAFETY: `len <= cap`, both offsets are inside (or one past) the allocation.
+        unsafe {
+            Cur {
+                p: base.add(len),
+                end: base.add(cap),
+            }
+        }
+    }
+
+    /// Sets `out`'s length to the cursor.
+    ///
+    /// # Safety
+    ///
+    /// `self` must come from [`Cur::of`] / [`Cur::grow`] on `out` (with no reallocation since)
+    /// and every byte below `self.p` must be initialised.
+    #[inline(always)]
+    unsafe fn commit(self, out: &mut Vec<u8>) {
+        let len = self.p.offset_from(out.as_ptr()) as usize;
+        out.set_len(len);
+    }
+
+    /// A cursor with at least `n` bytes of room.
+    #[inline(always)]
+    fn room(self, out: &mut Vec<u8>, n: usize) -> Cur {
+        if (self.end as usize) - (self.p as usize) >= n {
+            self
+        } else {
+            self.grow(out, n)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(self, out: &mut Vec<u8>, n: usize) -> Cur {
+        // SAFETY: the cursor's invariant (see `commit`).
+        unsafe { self.commit(out) };
+        out.reserve(n);
+        Cur::of(out)
+    }
+
+    /// Writes one byte. Needs 1 byte of room.
+    #[inline(always)]
+    unsafe fn byte(self, b: u8) -> Cur {
+        self.p.write(b);
+        Cur {
+            p: self.p.add(1),
+            end: self.end,
+        }
+    }
+
+    /// Copies `bytes`. Needs `bytes.len()` bytes of room.
+    #[inline(always)]
+    unsafe fn bytes(self, bytes: &[u8]) -> Cur {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.p, bytes.len());
+        Cur {
+            p: self.p.add(bytes.len()),
+            end: self.end,
+        }
+    }
+}
+
+/// Room a number needs: `itoa` writes at most 20 bytes, `ryu` at most 24.
+const NUMBER_ROOM: usize = 32;
+
+/// Writes a number token the way `CompactFormatter` does (`itoa` / `ryu` through serde_json):
+/// the formatter writes into a stack buffer, which is copied to the cursor.
+#[inline(always)]
+fn cur_formatted(
+    out: &mut Vec<u8>,
+    c: Cur,
+    write: impl FnOnce(&mut &mut [u8]) -> io::Result<()>,
+) -> Cur {
+    let mut buf = [0u8; NUMBER_ROOM];
+    let mut w = &mut buf[..];
+    write(&mut w).expect("a number fits in 32 bytes");
+    let n = NUMBER_ROOM - w.len();
+    let c = c.room(out, n);
+    // SAFETY: `n` bytes of room.
+    unsafe { c.bytes(&buf[..n]) }
+}
+
+#[inline(always)]
+fn cur_i64(out: &mut Vec<u8>, c: Cur, v: i64) -> Cur {
+    cur_formatted(out, c, |w| CompactFormatter.write_i64(w, v))
+}
+
+#[inline(always)]
+fn cur_u64(out: &mut Vec<u8>, c: Cur, v: u64) -> Cur {
+    cur_formatted(out, c, |w| CompactFormatter.write_u64(w, v))
+}
+
+/// serde_json's `serialize_f64`: NaN and infinities are written as `null`.
+#[inline(always)]
+fn cur_f64(out: &mut Vec<u8>, c: Cur, v: f64) -> Cur {
+    if v.is_finite() {
+        cur_formatted(out, c, |w| CompactFormatter.write_f64(w, v))
+    } else {
+        cur_lit(out, c, b"null")
+    }
+}
+
+/// serde_json's `serialize_f32`.
+#[inline(always)]
+fn cur_f32(out: &mut Vec<u8>, c: Cur, v: f32) -> Cur {
+    if v.is_finite() {
+        cur_formatted(out, c, |w| CompactFormatter.write_f32(w, v))
+    } else {
+        cur_lit(out, c, b"null")
+    }
+}
+
+#[inline(always)]
+fn cur_lit(out: &mut Vec<u8>, c: Cur, lit: &[u8]) -> Cur {
+    let c = c.room(out, lit.len());
+    // SAFETY: room for `lit`.
+    unsafe { c.bytes(lit) }
+}
+
+/// [`write_value`] with `CompactFormatter`, through the cursor.
+#[inline]
+fn cur_value(out: &mut Vec<u8>, c: Cur, value: &IValue) -> Cur {
+    match value.destructure_ref() {
+        DestructuredRef::Null => cur_lit(out, c, b"null"),
+        DestructuredRef::Bool(true) => cur_lit(out, c, b"true"),
+        DestructuredRef::Bool(false) => cur_lit(out, c, b"false"),
+        DestructuredRef::Number(n) => cur_number(out, c, n),
+        DestructuredRef::String(s) => cur_istr(out, c, s),
+        DestructuredRef::Array(a) => cur_array(out, c, a),
+        DestructuredRef::Object(o) => cur_object(out, c, o),
+    }
+}
+
+/// [`write_number`] through the cursor.
+#[inline]
+fn cur_number(out: &mut Vec<u8>, c: Cur, n: &INumber) -> Cur {
+    if n.has_decimal_point() {
+        cur_f64(out, c, n.to_f64().unwrap())
+    } else if let Some(v) = n.to_i64() {
+        cur_i64(out, c, v)
+    } else {
+        cur_u64(out, c, n.to_u64().unwrap())
+    }
+}
+
+/// [`write_seq`] through the cursor: `[`, the items separated by `,`, `]`.
+#[inline(always)]
+fn cur_seq<T>(
+    out: &mut Vec<u8>,
+    c: Cur,
+    items: &[T],
+    mut item: impl FnMut(&mut Vec<u8>, Cur, &T) -> Cur,
+) -> Cur {
+    let mut c = c.room(out, 2);
+    // SAFETY: 2 bytes of room: `[` and either `]` or the first item's room check.
+    c = unsafe { c.byte(b'[') };
+    let mut it = items.iter();
+    if let Some(v) = it.next() {
+        c = item(out, c, v);
+        for v in it {
+            c = c.room(out, 1);
+            // SAFETY: 1 byte of room.
+            c = unsafe { c.byte(b',') };
+            c = item(out, c, v);
+        }
+        c = c.room(out, 1);
+    }
+    // SAFETY: 1 byte of room (checked above, or the second byte of the first check).
+    unsafe { c.byte(b']') }
+}
+
+/// [`write_array`] through the cursor.
+fn cur_array(out: &mut Vec<u8>, c: Cur, a: &IArray) -> Cur {
+    match a.as_slice() {
+        ArraySliceRef::Heterogeneous(s) => cur_seq(out, c, s, cur_value),
+        ArraySliceRef::I8(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v.into())),
+        ArraySliceRef::U8(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v.into())),
+        ArraySliceRef::I16(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v.into())),
+        ArraySliceRef::U16(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v.into())),
+        ArraySliceRef::I32(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v.into())),
+        ArraySliceRef::U32(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v.into())),
+        ArraySliceRef::I64(s) => cur_seq(out, c, s, |o, c, &v| cur_i64(o, c, v)),
+        ArraySliceRef::U64(s) => cur_seq(out, c, s, |o, c, &v| match i64::try_from(v) {
+            Ok(v) => cur_i64(o, c, v),
+            Err(_) => cur_u64(o, c, v),
+        }),
+        ArraySliceRef::F64(s) => cur_seq(out, c, s, |o, c, &v| cur_f64(o, c, v)),
+        ArraySliceRef::F32(s) => cur_seq(out, c, s, |o, c, &v| cur_f32(o, c, v)),
+        ArraySliceRef::F16(s) => cur_seq(out, c, s, |o, c, &v| {
+            let shortest = find_shortest_roundtrip_f64(f64::from(v), |p| f16::from_f64(p) == v);
+            cur_f64(o, c, shortest)
+        }),
+        ArraySliceRef::BF16(s) => cur_seq(out, c, s, |o, c, &v| {
+            let shortest = find_shortest_roundtrip_f64(f64::from(v), |p| bf16::from_f64(p) == v);
+            cur_f64(o, c, shortest)
+        }),
+    }
+}
+
+/// [`write_object`] through the cursor: `{`, `key:value` pairs separated by `,`, `}`.
+fn cur_object(out: &mut Vec<u8>, c: Cur, o: &IObject) -> Cur {
+    let mut c = c.room(out, 1);
+    // SAFETY: 1 byte of room.
+    c = unsafe { c.byte(b'{') };
+    let mut first = true;
+    for (k, v) in o {
+        let (key, escape_free) = k.as_str_escape_free();
+        if escape_free {
+            // `,"key":` in one room check.
+            c = c.room(out, key.len() + 4);
+            // SAFETY: room for the separator, both quotes, the key and the colon.
+            unsafe {
+                if !first {
+                    c = c.byte(b',');
+                }
+                c = c.byte(b'"').bytes(key.as_bytes()).byte(b'"').byte(b':');
+            }
+        } else {
+            if !first {
+                c = c.room(out, 1);
+                // SAFETY: 1 byte of room.
+                c = unsafe { c.byte(b',') };
+            }
+            c = cur_str(out, c, key);
+            c = c.room(out, 1);
+            // SAFETY: 1 byte of room.
+            c = unsafe { c.byte(b':') };
+        }
+        c = cur_value(out, c, v);
+        first = false;
+    }
+    c = c.room(out, 1);
+    // SAFETY: 1 byte of room.
+    unsafe { c.byte(b'}') }
+}
+
+/// [`write_istr`] through the cursor.
+#[inline]
+fn cur_istr(out: &mut Vec<u8>, c: Cur, s: &IString) -> Cur {
+    let (s, escape_free) = s.as_str_escape_free();
+    if escape_free {
+        let c = c.room(out, s.len() + 2);
+        // SAFETY: room for the quotes and the bytes.
+        unsafe { c.byte(b'"').bytes(s.as_bytes()).byte(b'"') }
+    } else {
+        cur_str(out, c, s)
+    }
+}
+
+/// [`write_str`] through the cursor: scan, then one copy for a clean string.
+#[inline]
+fn cur_str(out: &mut Vec<u8>, c: Cur, s: &str) -> Cur {
+    match find_escape(s.as_bytes(), 0) {
+        None => {
+            let c = c.room(out, s.len() + 2);
+            // SAFETY: room for the quotes and the bytes.
+            unsafe { c.byte(b'"').bytes(s.as_bytes()).byte(b'"') }
+        }
+        Some(i) => cur_escaped(out, c, s, i),
+    }
+}
+
+/// [`write_escaped_tail`] through the cursor, quotes included: `s[..first]` is clean.
+#[cold]
+#[inline(never)]
+fn cur_escaped(out: &mut Vec<u8>, c: Cur, s: &str, first: usize) -> Cur {
+    let bytes = s.as_bytes();
+    let mut c = c.room(out, first + 1);
+    // SAFETY: room for the quote and the clean head.
+    c = unsafe { c.byte(b'"').bytes(&bytes[..first]) };
+    let mut start = first;
+    let mut i = first;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let escape = ESCAPE[b as usize];
+        if escape != 0 {
+            c = c.room(out, i - start + 6);
+            // SAFETY: room for the clean run and the longest escape (`\u00XX`).
+            unsafe {
+                c = c.bytes(&bytes[start..i]).byte(b'\\').byte(escape);
+                if escape == b'u' {
+                    static HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
+                    c = c
+                        .byte(b'0')
+                        .byte(b'0')
+                        .byte(HEX_DIGITS[(b >> 4) as usize])
+                        .byte(HEX_DIGITS[(b & 0xF) as usize]);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    c = c.room(out, bytes.len() - start + 1);
+    // SAFETY: room for the clean tail and the closing quote.
+    unsafe { c.bytes(&bytes[start..]).byte(b'"') }
 }
 
 /// serde_json's `ESCAPE` table: for each byte, 0 if it is written as it is,
@@ -794,6 +1125,19 @@ mod tests {
             String::from_utf8_lossy(&to_vec(v).unwrap()),
             String::from_utf8_lossy(&expected)
         );
+        // The generic writer (any `io::Write`) and the cursor agree.
+        let mut generic = Vec::new();
+        to_writer(&mut generic, v).unwrap();
+        assert_eq!(generic, expected);
+        // The cursor appends after existing bytes and grows from any starting capacity
+        // (every capacity up to the output length, in at most ~64 steps).
+        let step = (expected.len() / 64).max(1);
+        for cap in (0..=expected.len() + 2).step_by(step) {
+            let mut out = Vec::with_capacity(cap);
+            out.push(b'[');
+            write_compact_into(&mut out, v);
+            assert_eq!(&out[1..], &expected[..], "capacity {cap}");
+        }
         let mut pretty = Vec::new();
         write_json(&mut pretty, &mut serde_json::ser::PrettyFormatter::new(), v).unwrap();
         let mut expected_pretty = Vec::new();
