@@ -727,6 +727,11 @@ impl ArrayTag {
     }
 }
 
+/// Marks the branch that calls it as the less likely one (stable-Rust idiom for a branch weight).
+#[cold]
+#[inline]
+fn int_side() {}
+
 impl IArray {
     fn layout(cap: u32, tag: ArrayTag) -> Result<Layout, LayoutError> {
         Ok(Layout::new::<Header>()
@@ -1185,6 +1190,17 @@ impl IArray {
         self.push_general(item)
     }
 
+    /// `push` for `try_extend`'s loop: the integer branch is laid out off the fall-through
+    /// path (cold hint), so a non-integer item runs the loop's code as before the fast path.
+    #[inline(always)]
+    fn push_extend(&mut self, item: IValue) -> Result<(), IJsonError> {
+        if item.is_inline_int() {
+            int_side();
+            return self.push_int_item(item);
+        }
+        self.push_general(item)
+    }
+
     /// The general push: tag selection, promotion and growth, then the store.
     #[inline(always)]
     fn push_general(&mut self, item: IValue) -> Result<(), IJsonError> {
@@ -1610,7 +1626,7 @@ impl<U: Into<IValue> + private::Sealed> TryExtend<U> for IArray {
         let iter = iter.into_iter();
         self.reserve(iter.size_hint().0)?;
         for v in iter {
-            self.push(v)?;
+            self.push_extend(v.into())?;
         }
         Ok(())
     }
