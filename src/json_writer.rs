@@ -640,6 +640,9 @@ fn cur_seq<T>(
 }
 
 /// [`write_array`] through the cursor.
+///
+/// Kept out of line too, so the typed-array element loops it selects do not grow [`cur_value`].
+#[inline(never)]
 fn cur_array(out: &mut Vec<u8>, c: Cur, a: &IArray) -> Cur {
     match a.as_slice() {
         ArraySliceRef::Heterogeneous(s) => cur_seq(out, c, s, cur_value),
