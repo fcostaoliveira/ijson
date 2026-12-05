@@ -39,6 +39,14 @@ fn round_to_sig_digits(val: f64, sig_digits: u32) -> f64 {
 /// rounded value round-trips through the type. Then return that f64
 /// value, so that `serialize_f64` (via ryu) reproduces it.
 pub(crate) fn find_shortest_roundtrip_f64(f64_val: f64, roundtrips: impl Fn(f64) -> bool) -> f64 {
+    shortest_roundtrip_f64(f64_val, roundtrips)
+}
+
+/// [`find_shortest_roundtrip_f64`], always inlined: the `Serialize` impls below call this one, so
+/// their typed half-float loops keep it inlined whatever else the crate contains (the JSON
+/// writer keeps calling the out-of-line function).
+#[inline(always)]
+fn shortest_roundtrip_f64(f64_val: f64, roundtrips: impl Fn(f64) -> bool) -> f64 {
     if !f64_val.is_finite() || f64_val.fract() == 0.0 {
         return f64_val;
     }
@@ -124,7 +132,7 @@ impl Serialize for IArray {
                 let mut s = serializer.serialize_seq(Some(slice.len()))?;
                 for &v in slice {
                     let f64_val = f64::from(v);
-                    let shortest = find_shortest_roundtrip_f64(f64_val, |p| f16::from_f64(p) == v);
+                    let shortest = shortest_roundtrip_f64(f64_val, |p| f16::from_f64(p) == v);
                     s.serialize_element(&shortest)?;
                 }
                 s.end()
@@ -133,7 +141,7 @@ impl Serialize for IArray {
                 let mut s = serializer.serialize_seq(Some(slice.len()))?;
                 for &v in slice {
                     let f64_val = f64::from(v);
-                    let shortest = find_shortest_roundtrip_f64(f64_val, |p| bf16::from_f64(p) == v);
+                    let shortest = shortest_roundtrip_f64(f64_val, |p| bf16::from_f64(p) == v);
                     s.serialize_element(&shortest)?;
                 }
                 s.end()
