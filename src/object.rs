@@ -567,14 +567,17 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     // or shift: the entries are appended in an inline loop that makes no call. An object with a
     // table runs one out-of-line loop that probes and shifts each entry.
     #[inline]
-    unsafe fn extend_unique<I: Iterator<Item = (IString, IValue)>>(&mut self, entries: I)
+    unsafe fn extend_unique<I: Iterator<Item = (IString, IValue)>>(&mut self, mut entries: I)
     where
         Self: Sized,
     {
         if has_table(self.cap()) {
-            self.extend_unique_table(entries);
+            // By reference: the iterator stays in the caller's frame, which also drops it, so the
+            // out-of-line loop neither copies it nor runs its destructor.
+            self.extend_unique_table(&mut entries);
         } else {
-            for (key, value) in entries {
+            // By reference here too: iterating by value would move (copy) the iterator once more.
+            for (key, value) in &mut entries {
                 self.push(key, value);
             }
         }
@@ -582,7 +585,7 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
     // The table half of `extend_unique`.
     // SAFETY: as `extend_unique`, and the object has a table.
     #[inline(never)]
-    unsafe fn extend_unique_table<I: Iterator<Item = (IString, IValue)>>(&mut self, entries: I)
+    unsafe fn extend_unique_table<I: Iterator<Item = (IString, IValue)>>(&mut self, entries: &mut I)
     where
         Self: Sized,
     {
