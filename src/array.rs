@@ -1203,7 +1203,9 @@ impl IArray {
             // non-numeric item -> Heterogeneous.
             let desired_tag = ArrayTag::from_ivalue(item);
             if !self.is_static() {
-                self.promote_to_type(desired_tag)?;
+                // Same as `promote_to_type` for an empty array (retagged in
+                // place); one callee for both branches keeps their calls merged.
+                self.retag_to(desired_tag)?;
             } else if desired_tag != ArrayTag::Heterogeneous {
                 *self = IArray::with_capacity_and_tag(4, desired_tag)?;
             }
@@ -1218,13 +1220,14 @@ impl IArray {
         self.reserve(1)
     }
 
-    /// Moves a non-empty array to `new_tag` for an item it cannot hold. Out of
-    /// line, like the `promote_to_type` call it replaces, and deliberately not
+    /// Moves the array to `new_tag` for an item it cannot hold. Out of line,
+    /// like the `promote_to_type` call it replaces, and deliberately not
     /// `#[cold]`: on aarch64 the cold hint re-lays `prepare_for_item`'s blocks
-    /// and adds a taken branch to the common numeric push. The promoted copy is
-    /// allocated at the capacity the following `reserve(1)` would grow it to,
-    /// so the retag costs one allocation instead of an allocation and a
-    /// reallocation; the final capacity is unchanged.
+    /// and adds a taken branch to the common numeric push. A non-empty array's
+    /// promoted copy is allocated at the capacity the following `reserve(1)`
+    /// would grow it to, so the retag costs one allocation instead of an
+    /// allocation and a reallocation; the final capacity is unchanged. An empty
+    /// array is retagged in place, as `promote_to_type` does.
     #[inline(never)]
     fn retag_to(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
         let len = self.len();
