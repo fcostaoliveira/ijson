@@ -1181,11 +1181,17 @@ impl IArray {
     #[inline]
     pub fn push(&mut self, item: impl Into<IValue>) -> Result<(), IJsonError> {
         let item = item.into();
-        // An inline integer goes to one out-of-line handler (`push_int_item`), which stores it
-        // directly when it can and otherwise takes the general path itself. Every other item
-        // falls through to the general path below, with the same code as before this fast path.
+        // An inline integer is offered to `push_inline_int`, a frameless out-of-line leaf that
+        // stores it when the array's tag and room allow. A refused integer takes the general
+        // path out of line (`push_refused_int`). Every other item falls through to the general
+        // path below, with the same code as before this fast path.
         if item.is_inline_int() {
-            return self.push_int_item(item);
+            if self.push_inline_int(item.inline_int_bits()) {
+                // An inline integer owns no allocation: nothing to drop.
+                std::mem::forget(item);
+                return Ok(());
+            }
+            return self.push_refused_int(item);
         }
         self.push_general(item)
     }
@@ -1196,7 +1202,12 @@ impl IArray {
     fn push_extend(&mut self, item: IValue) -> Result<(), IJsonError> {
         if item.is_inline_int() {
             int_side();
-            return self.push_int_item(item);
+            if self.push_inline_int(item.inline_int_bits()) {
+                // An inline integer owns no allocation: nothing to drop.
+                std::mem::forget(item);
+                return Ok(());
+            }
+            return self.push_refused_int(item);
         }
         self.push_general(item)
     }
@@ -1211,18 +1222,12 @@ impl IArray {
         Ok(())
     }
 
-    /// Pushes an inline integer: stored by `push_inline_int` when the array's tag and room
-    /// allow it, otherwise by the general path.
-    /// Out of line on purpose: `push` is inlined into its callers (serde_json's per-element
-    /// dispatch, `try_extend`'s loop), whose non-integer path must keep the shape it has
-    /// without this fast path.
+    /// The general path for an inline integer that `push_inline_int` refused (empty, static,
+    /// full or float-typed array, or a value outside the element range).
+    /// Out of line on purpose: it keeps the general path's frame out of `push_inline_int`
+    /// and a second copy of the general path out of `push`'s callers.
     #[inline(never)]
-    fn push_int_item(&mut self, item: IValue) -> Result<(), IJsonError> {
-        if self.push_inline_int(item.inline_int_bits()) {
-            // An inline integer owns no allocation: nothing to drop.
-            std::mem::forget(item);
-            return Ok(());
-        }
+    fn push_refused_int(&mut self, item: IValue) -> Result<(), IJsonError> {
         self.push_general(item)
     }
 
@@ -1233,7 +1238,10 @@ impl IArray {
     /// value outside the element range), so the caller takes the general path. In the states
     /// it accepts, `prepare_for_item` would neither retag, promote nor grow, and
     /// `HeaderMut::push` would store the same value in the same slot.
-    #[inline(always)]
+    /// Out of line on purpose: a frameless leaf (no call, no saved register), so an accepted
+    /// integer pays one call and no prologue; `push` stays small in serde_json's per-element
+    /// dispatch (EXP-001d).
+    #[inline(never)]
     fn push_inline_int(&mut self, raw: usize) -> bool {
         use ArrayTag::*;
         let value = raw as i64 >> crate::value::TAG_SIZE_BITS;
