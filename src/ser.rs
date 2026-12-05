@@ -38,6 +38,9 @@ fn round_to_sig_digits(val: f64, sig_digits: u32) -> f64 {
 /// The approach: try rounding to increasing significant digits until the
 /// rounded value round-trips through the type. Then return that f64
 /// value, so that `serialize_f64` (via ryu) reproduces it.
+///
+/// Out of line, as the JSON writer's typed half-float loops have always called it.
+#[inline(never)]
 pub(crate) fn find_shortest_roundtrip_f64(f64_val: f64, roundtrips: impl Fn(f64) -> bool) -> f64 {
     shortest_roundtrip_f64(f64_val, roundtrips)
 }
