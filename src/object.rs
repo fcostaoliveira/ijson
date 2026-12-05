@@ -560,29 +560,40 @@ trait HeaderMut<'a>: ThinMutExt<'a, Header> {
         res
     }
 
-    // SAFETY: there must be capacity for one more entry, and key must be absent.
+    // SAFETY: there must be capacity for every entry, and the keys must be distinct and absent.
     //
-    // An object without a table has nothing to probe or shift: the entry is appended. The test
-    // comes first and is inlined into the caller, so the small-object path builds no probe state
-    // (`split()`, the `Vacancy`) and makes no call.
+    // The object's capacity does not change while it is filled, so whether it has a table is
+    // tested once per object, not once per entry. An object without a table has nothing to probe
+    // or shift: the entries are appended in an inline loop that makes no call. An object with a
+    // table runs one out-of-line loop that probes and shifts each entry.
     #[inline]
-    unsafe fn push_unique(&mut self, key: IString, value: IValue) {
+    unsafe fn extend_unique<I: Iterator<Item = (IString, IValue)>>(&mut self, entries: I)
+    where
+        Self: Sized,
+    {
         if has_table(self.cap()) {
-            self.push_unique_table(key, value);
+            self.extend_unique_table(entries);
         } else {
-            self.push(key, value);
+            for (key, value) in entries {
+                self.push(key, value);
+            }
         }
     }
-    // The table half of `push_unique`.
-    // SAFETY: as `push_unique`, and the object has a table.
+    // The table half of `extend_unique`.
+    // SAFETY: as `extend_unique`, and the object has a table.
     #[inline(never)]
-    unsafe fn push_unique_table(&mut self, key: IString, value: IValue) {
-        let vacancy = self
-            .split()
-            .find_bucket_impl::<false>(&key)
-            .expect_err("unique insertion only finds vacant buckets");
-        let index = self.push(key, value);
-        self.reborrow().split_mut().shift_table(vacancy, index);
+    unsafe fn extend_unique_table<I: Iterator<Item = (IString, IValue)>>(&mut self, entries: I)
+    where
+        Self: Sized,
+    {
+        for (key, value) in entries {
+            let vacancy = self
+                .split()
+                .find_bucket_impl::<false>(&key)
+                .expect_err("unique insertion only finds vacant buckets");
+            let index = self.push(key, value);
+            self.reborrow().split_mut().shift_table(vacancy, index);
+        }
     }
     fn clear(&mut self) {
         // Clear the table
@@ -945,10 +956,7 @@ impl IObject {
             // The parser has already removed duplicate keys. Objects above
             // the storage threshold still need their hash table initialized.
             unsafe {
-                let mut header = obj.header_mut();
-                for (key, value) in entries {
-                    header.push_unique(key, value);
-                }
+                obj.header_mut().extend_unique(entries.into_iter());
             }
         }
         Ok(obj)
@@ -964,10 +972,7 @@ impl IObject {
             // guarantees unique keys. Existing probing and shifting preserve
             // the final table's collision and lookup invariants.
             unsafe {
-                let mut header = obj.header_mut();
-                for (key, value) in entries.drain(..) {
-                    header.push_unique(key, value);
-                }
+                obj.header_mut().extend_unique(entries.drain(..));
             }
         }
         Ok(obj)
