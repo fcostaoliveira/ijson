@@ -150,6 +150,9 @@ impl Serialize for IArray {
 }
 
 impl Serialize for IObject {
+    // Kept out of line: which of the mutually recursive `serialize` functions LLVM inlines into
+    // which otherwise depends on unrelated code elsewhere in the crate.
+    #[inline(never)]
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
