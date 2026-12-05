@@ -1185,13 +1185,10 @@ impl IArray {
         // stores it when the array's tag and room allow. A refused integer takes the general
         // path out of line (`push_refused_int`). Every other item falls through to the general
         // path below, with the same code as before this fast path.
-        if item.is_inline_int() {
-            if self.push_inline_int(item.inline_int_bits()) {
-                // An inline integer owns no allocation: nothing to drop.
-                std::mem::forget(item);
-                return Ok(());
-            }
-            return self.push_refused_int(item);
+        if item.is_inline_int() && self.push_inline_int(item.inline_int_bits()) {
+            // An inline integer owns no allocation: nothing to drop.
+            std::mem::forget(item);
+            return Ok(());
         }
         self.push_general(item)
     }
