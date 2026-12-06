@@ -811,6 +811,18 @@ impl IArray {
     /// Converts this array to a new type, promoting all existing elements.
     /// This is used for automatic type promotion when incompatible types are added.
     fn promote_to_type(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
+        self.promote_to_type_with_capacity(new_tag, 0)
+    }
+
+    /// As `promote_to_type`; when the items are moved to a new allocation, it
+    /// holds at least `min_cap` items. Always inlined, so `promote_to_type`
+    /// (`min_cap == 0`) compiles as before.
+    #[inline(always)]
+    fn promote_to_type_with_capacity(
+        &mut self,
+        new_tag: ArrayTag,
+        min_cap: usize,
+    ) -> Result<(), IJsonError> {
         if self.is_static() || self.header().type_tag() == new_tag {
             return Ok(());
         }
@@ -829,7 +841,8 @@ impl IArray {
             return Ok(());
         }
 
-        let mut new_array = Self::with_capacity_and_tag(current_len as usize, new_tag)?;
+        let mut new_array =
+            Self::with_capacity_and_tag((current_len as usize).max(min_cap), new_tag)?;
         unsafe {
             let src_hd = self.header();
             let src_tag = src_hd.type_tag();
@@ -1199,10 +1212,27 @@ impl IArray {
             if !(current_tag == ArrayTag::Heterogeneous
                 || self.can_push_directly(item, current_tag))
             {
-                self.promote_to_type(current_tag.promote_with(ArrayTag::from_ivalue(item)))?;
+                self.retag_to(current_tag.promote_with(ArrayTag::from_ivalue(item)))?;
             }
         }
         self.reserve(1)
+    }
+
+    /// Moves a non-empty array to `new_tag` for an item it cannot hold. Out of
+    /// line, like the `promote_to_type` call it replaces, and deliberately not
+    /// `#[cold]`: on aarch64 the cold hint re-lays `prepare_for_item`'s blocks
+    /// and adds a taken branch to the common numeric push. The promoted copy is
+    /// allocated at the capacity the following `reserve(1)` would grow it to,
+    /// so the retag costs one allocation instead of an allocation and a
+    /// reallocation; the final capacity is unchanged.
+    #[inline(never)]
+    fn retag_to(&mut self, new_tag: ArrayTag) -> Result<(), IJsonError> {
+        let len = self.len();
+        let grown = cmp::max(
+            len.checked_mul(2).ok_or(AllocError)?,
+            len.checked_add(1).ok_or(AllocError)?.max(4),
+        );
+        self.promote_to_type_with_capacity(new_tag, grown as usize)
     }
 
     /// Check if an item can be pushed directly to a typed array without promotion
@@ -2147,6 +2177,44 @@ mod tests {
     use super::*;
     use crate::IObject;
     use serde::Deserialize;
+
+    /// A typed array retagged by a non-numeric item ends with the capacity the
+    /// two-step promotion gave (promote at capacity == len, then `reserve(1)`):
+    /// `max(2 * len, 4)`, whatever the starting slack, through `push`,
+    /// `insert(0)` and `try_extend`, with the items preserved.
+    #[test]
+    fn test_retag_capacity_matches_two_step_promotion() {
+        for len in 1usize..=40 {
+            for slack in [0usize, 1, 7] {
+                for op in 0..3 {
+                    let mut arr = IArray::with_capacity(len + slack).unwrap();
+                    for i in 0..len {
+                        arr.push(IValue::from((i % 100) as i64)).unwrap();
+                    }
+                    assert_eq!(arr.header().type_tag(), ArrayTag::I8);
+                    let item = IValue::from("tag");
+                    match op {
+                        0 => arr.push(item).unwrap(),
+                        1 => arr.insert(0, item).unwrap(),
+                        _ => arr.try_extend(Some(item)).unwrap(),
+                    }
+                    assert_eq!(arr.header().type_tag(), ArrayTag::Heterogeneous);
+                    assert_eq!(arr.len() as usize, len + 1);
+                    assert_eq!(
+                        arr.capacity() as usize,
+                        (2 * len).max(4),
+                        "len {len} slack {slack} op {op}"
+                    );
+                    let nums: Vec<i64> = arr
+                        .iter()
+                        .filter_map(|v| v.as_number().and_then(|n| n.to_i64()))
+                        .collect();
+                    let want: Vec<i64> = (0..len).map(|i| (i % 100) as i64).collect();
+                    assert_eq!(nums, want);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_from_vec_memory_safety() {
