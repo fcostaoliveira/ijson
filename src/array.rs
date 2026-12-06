@@ -1202,7 +1202,14 @@ impl IArray {
     fn push_extend(&mut self, item: IValue) -> Result<(), IJsonError> {
         if item.is_inline_int() {
             int_side();
-            return self.push_int_item(item);
+            // The leaf's store inlined here, with no call on the accepted path; a refused
+            // integer takes the general path out of line.
+            if self.store_inline_int(item.inline_int_bits()) {
+                // An inline integer owns no allocation: nothing to drop.
+                std::mem::forget(item);
+                return Ok(());
+            }
+            return self.push_refused_int(item);
         }
         self.push_general(item)
     }
@@ -1226,20 +1233,6 @@ impl IArray {
         self.push_general(item)
     }
 
-    /// `try_extend`'s integer side: the leaf's store inlined, and a refused integer handed on
-    /// to `push_refused_int` (a tail call). Out of line on purpose: `try_extend`'s loop calls
-    /// it with one `bl`, so the loop's non-integer path keeps the code it has without this
-    /// fast path, and an accepted integer pays one call and no prologue.
-    #[inline(never)]
-    fn push_int_item(&mut self, item: IValue) -> Result<(), IJsonError> {
-        if self.store_inline_int(item.inline_int_bits()) {
-            // An inline integer owns no allocation: nothing to drop.
-            std::mem::forget(item);
-            return Ok(());
-        }
-        self.push_refused_int(item)
-    }
-
     /// `push`'s integer leaf: `store_inline_int` out of line.
     /// Out of line on purpose: a frameless leaf (no call, no saved register), so an accepted
     /// integer pays one call and no prologue; `push` stays small in serde_json's per-element
@@ -1256,7 +1249,7 @@ impl IArray {
     /// value outside the element range), so the caller takes the general path. In the states
     /// it accepts, `prepare_for_item` would neither retag, promote nor grow, and
     /// `HeaderMut::push` would store the same value in the same slot.
-    /// Inlined into its two out-of-line callers, `push_inline_int` and `push_int_item`.
+    /// Inlined into `push_inline_int` and into `try_extend`'s loop (`push_extend`).
     #[inline(always)]
     fn store_inline_int(&mut self, raw: usize) -> bool {
         use ArrayTag::*;
