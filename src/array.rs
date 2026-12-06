@@ -1226,10 +1226,10 @@ impl IArray {
         self.push_general(item)
     }
 
-    /// `try_extend`'s integer side: the leaf's store inlined, and a refused integer handed on
-    /// to `push_refused_int` (a tail call). Out of line on purpose: `try_extend`'s loop calls
-    /// it with one `bl`, so the loop's non-integer path keeps the code it has without this
-    /// fast path, and an accepted integer pays one call and no prologue.
+    /// `try_extend`'s integer side: the leaf's store inlined, and a refused integer taking the
+    /// general path inlined here, so the function has a frame.
+    /// Out of line on purpose: `try_extend`'s loop calls it with one `bl`, so the loop's
+    /// non-integer path keeps the code it has without this fast path.
     #[inline(never)]
     fn push_int_item(&mut self, item: IValue) -> Result<(), IJsonError> {
         if self.store_inline_int(item.inline_int_bits()) {
@@ -1237,7 +1237,7 @@ impl IArray {
             std::mem::forget(item);
             return Ok(());
         }
-        self.push_refused_int(item)
+        self.push_general(item)
     }
 
     /// `push`'s integer leaf: `store_inline_int` out of line.
