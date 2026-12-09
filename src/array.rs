@@ -1243,7 +1243,7 @@ impl IArray {
     /// `push`'s integer leaf: `store_inline_int` out of line.
     /// Out of line on purpose: a frameless leaf (no call, no saved register), so an accepted
     /// integer pays one call and no prologue; `push` stays small in serde_json's per-element
-    /// dispatch (EXP-001d).
+    /// dispatch.
     #[inline(never)]
     fn push_inline_int(&mut self, raw: usize) -> bool {
         self.store_inline_int(raw)
